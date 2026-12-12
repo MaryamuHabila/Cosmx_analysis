@@ -1,4 +1,7 @@
-.Rproj.user
+.DS_Store
 .Rhistory
 .RData
-.Ruserdata
+.Rproj.user/
+*.RDS
+*.rds
+_freeze/

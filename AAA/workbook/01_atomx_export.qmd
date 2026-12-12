@@ -1,0 +1,328 @@
+---
+title: "Retrieving the AtoMx export"
+subtitle: "Downloading the processed CosMx data from AtoMx to a local computer"
+---
+
+The processed data of the study were downloaded from AtoMx with one script, `00_download_AAA_AtoMx_export.sh`. This page shows how that script was run, what it produced, and then goes through the script explained in detail. In AtoMx, the slide of this study is **AC20260629_AAA3**.
+
+## AtoMx in brief
+
+After a CosMx run, the instrument uploads its raw images to **AtoMx® Spatial Informatics Platform (SIP)**, the cloud platform of NanoString / Bruker Spatial Biology. AtoMx carries out the primary processing:
+
+1. **Decoding**: turns the imaging cycles into transcripts, each with a gene name and x, y, z coordinates.
+2. **Cell segmentation**: draws the outline of every cell from the morphology stains.
+3. **Assignment**: assigns each transcript to a cell, giving the cell × gene count matrix.
+
+The results are kept in AtoMx as a **study**. From the study page, the data can be **exported**. AtoMx writes the finished export to an **SFTP server**, where it can be downloaded by logging in with your AtoMx username and password.
+
+## How the download was run
+
+The whole download is done by **one script**, `00_download_AAA_AtoMx_export.sh`, kept in the script folder. It was run from the Terminal with these three lines:
+
+```{bash}
+#| eval: false
+cd /Users/maryamuhabilausman/Desktop/Cosmx_analysis/Unsupervised_clustering_latest/AAA
+chmod +x 00_download_AAA_AtoMx_export.sh      # once: allows the file to run as a program
+./00_download_AAA_AtoMx_export.sh             # details, download, check
+```
+
+The AtoMx password was typed in; it is not shown on screen and is not saved anywhere. Run with no extra word, the script does its three steps in order:
+
+| Step | What it does |
+|---|---|
+| 1. details | Lists the export on the server and the size of what will be downloaded |
+| 2. download | Downloads the Seurat object, `flatFiles/` and `md5sum/` (resumes if interrupted) |
+| 3. check | Checks that every file the R scripts need has arrived, and that each file's MD5 checksum matches the one AtoMx recorded |
+
+Each step can also be run on its own, for example `./00_download_AAA_AtoMx_export.sh check`.
+
+::: {.callout-note title="Before downloading"}
+In AtoMx, wait until the export is finished: the message *"Export is in progress..."* must have disappeared.
+:::
+
+## Result
+
+The script leaves a record of every step in the folder `AtoMx_export_details/`. The code below only reads those records; it does not connect to AtoMx.
+
+```{r}
+#| label: download-records
+script_dir <- "/Users/maryamuhabilausman/Desktop/Cosmx_analysis/Unsupervised_clustering_latest/AAA"   # <- change here
+cfg     <- yaml::read_yaml(file.path(script_dir, "config_AAA.yaml"), fileEncoding = "UTF-8")
+details <- file.path(cfg$paths$results_root, "AtoMx_export_details")
+
+show_record <- function(file, title) {
+  f <- file.path(details, file)
+  cat("==== ", title, " (", file, ")\n", sep = "")
+  if (file.exists(f)) cat(readLines(f, warn = FALSE), sep = "\n") else cat("not found\n")
+  cat("\n")
+}
+show_record("export_name.txt",                   "export ID")
+show_record("remote_top_level.txt",              "export folder on the server")
+show_record("remote_download_sizes.txt",         "size of what was downloaded")
+show_record("local_total_size.txt",              "size of the local copy")
+show_record("files_needed_by_the_R_scripts.txt", "files the R scripts need")
+```
+
+MD5 check, summarised:
+
+```{r}
+#| label: md5-summary
+md5_file <- file.path(details, "md5_check.txt")
+if (file.exists(md5_file)) {
+  md5 <- readLines(md5_file, warn = FALSE)
+  table(status = sub("^(OK|MD5 MISMATCH|not downloaded).*$", "\\1", md5))
+}
+```
+
+**What to check:**
+
+- The **export ID** is the name AtoMx gave the export folder: the study name followed by the date and time of the export.
+- Every file the R scripts need is `found`; none is `MISSING`.
+- Every downloaded file is `OK`; none is `MD5 MISMATCH`. Files counted as `not downloaded` belong to folders that were skipped on purpose (see below).
+
+::: {.callout-note}
+The export was downloaded to `DATA_DIR` (set in the script). The configuration file (`paths: results_root`) points to that folder, which is where the records above are read from.
+:::
+
+## What was downloaded, and why
+
+An AtoMx export contains more than the analysis needs. Only three items were downloaded:
+
+| Item in the export | What it holds | Downloaded? |
+|---|---|---|
+| `seuratObject_*.RDS` | One R Seurat object: count matrices (`RNA`, `negprobes`, `falsecode` assays), per-cell metadata and spatial data | **Yes**: read on the next page |
+| `flatFiles/` | The same data as compressed tables (see below) | **Yes** |
+| `md5sum/` | MD5 checksums of the exported files | **Yes**: used to check the download |
+| `DecodedFiles/` | Raw decoding output per FOV | No: very large, not used |
+| `TileDB/` | Image data | No: very large, not used |
+
+The flat files, one set per slide:
+
+| Flat file | One row per | Used by |
+|---|---|---|
+| `*_exprMat_file.csv.gz` | cell: counts of every gene and control probe | Only if the export has no Seurat object |
+| `*_metadata_file.csv.gz` | cell: FOV, area, position and other per-cell values | Only if the export has no Seurat object |
+| `*_fov_positions_file.csv.gz` | FOV: its position on the slide | Next page (cross-check) |
+| `*_tx_file.csv.gz` | transcript: gene, x, y, z, FOV, cell | Later quality control |
+| `*polygons.csv.gz` | vertex of a cell outline | Kept as a copy |
+
+## The script, explained in detail
+
+The six parts below are the complete content of `00_download_AAA_AtoMx_export.sh`, in the order they appear in the file.
+
+### Part 1 of 6: settings
+
+The only part that changes from one study to another.
+
+```{bash}
+#| eval: false
+#!/usr/bin/env bash
+set -euo pipefail
+
+## ---- settings                                                              <- change here if needed
+HOST="eu.export.atomx.nanostring.eu"
+PORT=22
+ATOMX_USER="<your AtoMx login e-mail>"
+EXPORT_NAME="AAATomset2July202_13_09_2026_2_36_56_198"  # Output Folder Name shown by AtoMx for this export
+EXPORT_PATTERN="AAA"                                    # part of the export folder name (case-insensitive); slide AC20260629_AAA3
+DATA_DIR="/Volumes/Untitled 2/Celltyping_Dec/AAA/Download"
+DETAILS="${DATA_DIR}/AtoMx_export_details"           # listings, logs and the file check
+PARALLEL=4
+WANTED_DIRS="flatFiles md5sum"                          # DecodedFiles, TileDB skipped
+WANTED_FILES="seuratObject_*.RDS"
+```
+
+| Setting | Meaning |
+|---|---|
+| `HOST`, `PORT` | Address of the AtoMx SFTP server for the region (here Europe), port 22 |
+| `ATOMX_USER` | AtoMx login e-mail. The password is asked when the script runs and is never written in the script |
+| `EXPORT_NAME` | The export ID: the **Output Folder Name** AtoMx shows when the export has finished (here `AAATomset2July202_13_09_2026_2_36_56_198`). When it is set, the server is not searched |
+| `EXPORT_PATTERN` | Part of the export folder name, used to find it on the server |
+| `DATA_DIR` | Local folder the export is downloaded to |
+| `DETAILS` | Sub-folder for the records and logs |
+| `PARALLEL` | Number of files downloaded at the same time |
+| `WANTED_DIRS`, `WANTED_FILES` | What is downloaded |
+
+### Part 2 of 6: log file, password and connection
+
+```{bash}
+#| eval: false
+STEP="${1:-all}"
+mkdir -p "${DATA_DIR}" "${DETAILS}"
+STAMP="$(date +%Y%m%d_%H%M%S)"
+LOG="${DETAILS}/download_log_${STAMP}.txt"
+echo "AAA AtoMx export  |  step: ${STEP}  |  $(date)" | tee -a "${LOG}"
+
+ask_password() {
+  if [ -z "${LFTP_PASSWORD:-}" ]; then
+    read -r -s -p "AtoMx password for ${ATOMX_USER}: " LFTP_PASSWORD; echo
+    export LFTP_PASSWORD
+  fi
+}
+run_lftp() {
+  lftp --env-password -u "${ATOMX_USER}" -p "${PORT}" \
+       -e "set sftp:auto-confirm yes; set net:max-retries 10; set net:reconnect-interval-base 15; \
+           set net:timeout 60; set xfer:clobber on; $1; bye" "sftp://${HOST}" 2>&1 | tee -a "${LOG}"
+}
+```
+
+- `STEP` is the word typed after the script name (`details`, `download`, `check`), or `all` if none.
+- Every message is also written to a dated log file in `AtoMx_export_details/`.
+- `ask_password` asks for the password once, without showing it.
+- `run_lftp` logs in to the SFTP server, runs the commands it is given, and retries up to 10 times if the connection drops.
+
+### Part 3 of 6: finding the export on the server
+
+```{bash}
+#| eval: false
+## ---- which export folder (EXPORT_NAME, else the saved one, else search the server)
+find_export() {
+  if [ -z "${EXPORT_NAME}" ] && [ -s "${DETAILS}/export_name.txt" ]; then
+    EXPORT_NAME="$(head -1 "${DETAILS}/export_name.txt")"
+    echo "export id from ${DETAILS}/export_name.txt: ${EXPORT_NAME}" | tee -a "${LOG}"
+  fi
+  if [ -z "${EXPORT_NAME}" ]; then
+    command -v lftp >/dev/null 2>&1 || { echo "STOPPED: install lftp (brew install lftp) or set EXPORT_NAME"; exit 1; }
+    echo "---- searching the server for an export folder containing '${EXPORT_PATTERN}'" | tee -a "${LOG}"
+    run_lftp "cls -1 / > \"${DETAILS}/remote_root_listing.txt\""
+    CANDS="$(sed 's#/$##; s#^/##' "${DETAILS}/remote_root_listing.txt" | grep -i -- "${EXPORT_PATTERN}" || true)"
+    N="$(printf '%s\n' "${CANDS}" | grep -c . || true)"
+    echo "every folder on the server:" | tee -a "${LOG}"; cat "${DETAILS}/remote_root_listing.txt" | tee -a "${LOG}"
+    if [ "${N}" -eq 1 ]; then
+      EXPORT_NAME="${CANDS}"
+    elif [ "${N}" -eq 0 ]; then
+      echo "STOPPED: no folder containing '${EXPORT_PATTERN}' on the server (export not finished yet?)." | tee -a "${LOG}"
+      echo "         See the list above; set EXPORT_NAME in this script and run again." | tee -a "${LOG}"; exit 1
+    else
+      echo "STOPPED: ${N} folders contain '${EXPORT_PATTERN}':" | tee -a "${LOG}"; printf '%s\n' "${CANDS}" | tee -a "${LOG}"
+      echo "         copy the right one into EXPORT_NAME at the top of this script and run again." | tee -a "${LOG}"; exit 1
+    fi
+  fi
+  echo "${EXPORT_NAME}" > "${DETAILS}/export_name.txt"
+  REMOTE="/${EXPORT_NAME}"
+  LOCAL="${DATA_DIR}/AtoMx_${EXPORT_NAME}"
+  mkdir -p "${LOCAL}"
+  echo "export: ${EXPORT_NAME}  ->  ${LOCAL}" | tee -a "${LOG}"
+}
+```
+
+The export ID is taken from `EXPORT_NAME` if set, else from `export_name.txt` of an earlier run, else from the server: the one folder whose name contains `EXPORT_PATTERN`. If no folder or several folders match, the script stops and lists them. The ID is saved to `export_name.txt`, which **the R scripts read to find the export**, and the files go to `AtoMx_<export ID>/`.
+
+### Part 4 of 6: step 1, details
+
+```{bash}
+#| eval: false
+## ---- step 1: export details
+step_details() {
+  echo "---- details: ${REMOTE}" | tee -a "${LOG}"
+  CMDS="cd \"${REMOTE}\"; ls -l > \"${DETAILS}/remote_top_level.txt\""
+  for d in ${WANTED_DIRS}; do
+    CMDS="${CMDS}; find -l ${d} > \"${DETAILS}/remote_${d}_files_with_sizes.txt\"; du -sh ${d} >> \"${DETAILS}/remote_download_sizes.txt\""
+  done
+  : > "${DETAILS}/remote_download_sizes.txt"
+  run_lftp "${CMDS}"
+  cat "${DETAILS}/remote_top_level.txt" | tee -a "${LOG}"
+  echo "sizes of what will be downloaded:" | tee -a "${LOG}"; cat "${DETAILS}/remote_download_sizes.txt" | tee -a "${LOG}"
+  if ! grep -qi "seuratObject" "${DETAILS}/remote_top_level.txt"; then
+    echo "WARNING: no seuratObject*.RDS in the export yet - is the AtoMx export finished?" | tee -a "${LOG}"
+  fi
+  df -h "${DATA_DIR}" | tee "${DETAILS}/local_free_space_before_download.txt" | tee -a "${LOG}"
+}
+```
+
+Downloads nothing. It records what is on the server, the size of what will be downloaded and the free local disk space, and warns if the Seurat object is not on the server yet.
+
+### Part 5 of 6: step 2, download
+
+```{bash}
+#| eval: false
+## ---- step 2: download (resumes; skips files already complete)
+step_download() {
+  command -v lftp >/dev/null 2>&1 || { echo "STOPPED: lftp is not installed. brew install lftp" | tee -a "${LOG}"; exit 1; }
+  echo "---- download: ${WANTED_FILES} ${WANTED_DIRS} from ${REMOTE} -> ${LOCAL}" | tee -a "${LOG}"
+  KEEP_AWAKE=""; command -v caffeinate >/dev/null 2>&1 && KEEP_AWAKE="caffeinate -i -s"
+  CMDS="lcd \"${LOCAL}\"; cd \"${REMOTE}\"; mget -c ${WANTED_FILES}"
+  for d in ${WANTED_DIRS}; do
+    CMDS="${CMDS}; mirror --continue --parallel=${PARALLEL} --verbose=1 ${d} \"${LOCAL}/${d}\""
+  done
+  ${KEEP_AWAKE} lftp --env-password -u "${ATOMX_USER}" -p "${PORT}" \
+    -e "set sftp:auto-confirm yes; set net:max-retries 10; set net:reconnect-interval-base 15; set net:timeout 60; \
+        ${CMDS}; bye" "sftp://${HOST}" 2>&1 | tee -a "${LOG}"
+  echo "download finished: $(date)" | tee -a "${LOG}"
+}
+```
+
+Downloads the Seurat object and the two folders. Partly downloaded files are continued rather than restarted, and finished files are skipped, so if the connection drops, the same command is simply run again. `caffeinate` keeps the Mac awake until the download ends.
+
+### Part 6 of 6: step 3, check, and running the chosen step
+
+```{bash}
+#| eval: false
+## ---- step 3: check what arrived
+step_check() {
+  echo "---- check: ${LOCAL}" | tee -a "${LOG}"
+  ( cd "${LOCAL}" && find . -type f -exec ls -l {} \; ) > "${DETAILS}/local_files_with_sizes.txt"
+  du -sh "${LOCAL}" | tee "${DETAILS}/local_total_size.txt" | tee -a "${LOG}"
+  CHECK="${DETAILS}/files_needed_by_the_R_scripts.txt"
+  {
+    echo "Files needed by the AAA R scripts (found = path; MISSING = not in the download)"
+    echo "checked: $(date)"
+    for pat in "seuratObject*.RDS" "*_tx_file.csv.gz" "*_fov_positions_file.csv.gz" "*_metadata_file.csv.gz" \
+               "*_exprMat_file.csv.gz" "*polygons.csv.gz"; do
+      hits="$(find "${LOCAL}" -type f -iname "${pat}" 2>/dev/null || true)"
+      if [ -n "${hits}" ]; then echo "found   ${pat}:"; echo "${hits}" | sed 's/^/          /'
+      else echo "MISSING ${pat}"; fi
+    done
+  } | tee "${CHECK}" | tee -a "${LOG}"
+  MD5OUT="${DETAILS}/md5_check.txt"; : > "${MD5OUT}"
+  if [ -d "${LOCAL}/md5sum" ]; then
+    find "${LOCAL}/md5sum" -type f -print0 | xargs -0 cat 2>/dev/null | tr -d '\r' | while read -r sum name rest; do
+      [ -z "${name:-}" ] && continue
+      case "${sum}" in *[!0-9a-fA-F]*|"") continue ;; esac
+      [ "${#sum}" -ne 32 ] && continue
+      f="$(find "${LOCAL}" -type f -name "$(basename "${name#\*}")" -not -path "*/md5sum/*" | head -1)"
+      if [ -z "${f}" ]; then echo "not downloaded  $(basename "${name}")" >> "${MD5OUT}"; continue; fi
+      got="$(md5 -q "${f}" 2>/dev/null || md5sum "${f}" | cut -d' ' -f1)"
+      if [ "${got}" = "${sum}" ]; then echo "OK              ${f#${LOCAL}/}" >> "${MD5OUT}"
+      else echo "MD5 MISMATCH    ${f#${LOCAL}/}  (delete this file, then re-run: ./00_download_AAA_AtoMx_export.sh download)" >> "${MD5OUT}"; fi
+    done
+    grep -v "^not downloaded" "${MD5OUT}" | tee -a "${LOG}" || true
+    echo "$(grep -c '^OK' "${MD5OUT}" || true) OK, $(grep -c 'MISMATCH' "${MD5OUT}" || true) mismatched -> ${MD5OUT}" | tee -a "${LOG}"
+  else
+    echo "no md5sum folder downloaded - md5 check skipped" | tee -a "${LOG}"
+  fi
+}
+
+case "${STEP}" in
+  details)  command -v lftp >/dev/null 2>&1 && ask_password; find_export; step_details ;;
+  download) command -v lftp >/dev/null 2>&1 && ask_password; find_export; step_download ;;
+  check)    find_export; step_check ;;
+  all)      command -v lftp >/dev/null 2>&1 && ask_password; find_export; step_details; step_download; step_check ;;
+  *)        echo "usage: $0 [details|download|check|all]"; exit 1 ;;
+esac
+unset LFTP_PASSWORD
+```
+
+`step_check` writes the two records shown under **Result**: whether each needed file was found, and whether each file's MD5 checksum matches. The `case` block at the end runs the step that was asked for (all three when no word is given), and `unset LFTP_PASSWORD` removes the password from memory.
+
+## To run it yourself
+
+- An **AtoMx account** with access to the study.
+- The **SFTP host** of your AtoMx region (`HOST` in Part 1).
+- **lftp**, which can resume interrupted downloads: `brew install lftp` on a Mac.
+- Enough free disk space; step 1 reports both the export size and the free space.
+
+Change the settings in Part 1, then run the three lines shown under **How the download was run**. The result is this folder:
+
+```
+<DATA_DIR>/
+├── AtoMx_<export ID>/                      the export
+│   ├── seuratObject_<...>.RDS              read on the next page
+│   ├── flatFiles/
+│   └── md5sum/
+└── AtoMx_export_details/                   records written by the script
+    ├── export_name.txt                     the export ID; the R scripts use it to find the export
+    ├── download_log_<date_time>.txt        one log per run
+    ├── files_needed_by_the_R_scripts.txt   found / MISSING
+    └── md5_check.txt                       OK / MD5 MISMATCH
+```

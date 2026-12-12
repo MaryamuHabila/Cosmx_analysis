@@ -1,0 +1,863 @@
+---
+title: "Data loading and pre-QC exploration"
+subtitle: "Reading the AtoMx export, checking it, finding the tissue sections and describing the data before quality control"
+---
+
+This page loads the AtoMx export into R and describes the data **before any quality control**. No cell and no gene is removed here. It follows the script `Control_Script1_Loading.R` step by step: for each step, the code, then its result, then a short explanation.
+
+| Step | What it does |
+|---|---|
+| 1 | Read the AtoMx export |
+| 2 | Check that the object holds everything later steps need |
+| 3 | Count slides, cells and FOVs, and compare with AtoMx |
+| 4 | Extract the count matrices and check them |
+| 5 | Check the cell positions |
+| 6 | Find and name the tissue sections |
+| 7 | Summarise each section, FOV and slide |
+| 8 | Count cells and FOVs per transcript-count band |
+| 9 | Draw the maps for visual checks |
+| 10 | Save everything the quality-control step needs |
+
+The folders, the configuration file and the helper functions are described under **Settings and files** at the end of the page.
+
+```{r}
+#| label: setup
+#| code-fold: true
+#| code-summary: "Set-up code: packages, configuration file, helper functions, output folders (explained under Settings and files)"
+#| message: false
+#| warning: false
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix); library(data.table)
+  library(dbscan); library(ggplot2); library(yaml)
+})
+
+## folder holding config_Control.yaml and functions_Control.R
+script_dir <- "/Users/maryamuhabilausman/Desktop/Cosmx_analysis/Unsupervised_clustering_latest/Control"   # <- change here
+cfg <- read_yaml(file.path(script_dir, "config_Control.yaml"), fileEncoding = "UTF-8")
+source(file.path(script_dir, "functions_Control.R"))
+if (!exists("%||%", mode = "function")) `%||%` <- function(a, b) if (is.null(a)) b else a
+
+## stop at once if functions_Control.R is an older version
+need_fun <- c("resolve_export_dir", "export_files", "slide_of_cell", "slide_shifts", "get_counts", "fmt", "gsave",
+              "find_sections_per_slide", "hull_area_mm2", "assign_tx_band", "tx_band_labels", "plot_tx_bands")
+miss_fun <- need_fun[!vapply(need_fun, exists, logical(1), mode = "function")]
+if (length(miss_fun)) stop("functions_Control.R does not define: ", paste(miss_fun, collapse = ", "))
+
+## output folders
+output_dir <- cfg$paths$load_dir
+dpi        <- cfg$plot_dpi %||% 300
+dir_plots  <- file.path(output_dir, "spatial_plots")
+plot_dirs  <- setNames(file.path(dir_plots, c("01_sections", "02_FOV_mean_transcripts", "03_cell_transcripts",
+                                              "04_FOV_median_transcripts")),
+                       c("sections", "fov_mean", "cell", "fov_median"))
+for (d in c(output_dir, plot_dirs)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+## section names: C1, C2, C3 ... in reading order (rows top to bottom, left to right within a row)
+SECTION_PREFIX <- cfg$sections$label_prefix %||% "C"
+order_sections_reading <- function(cen, row_gap_mm = 3) {
+  cen <- as.data.table(copy(cen))
+  setorder(cen, slide, -y)
+  cen[, row := cumsum(c(TRUE, abs(diff(y)) > row_gap_mm)), by = slide]
+  setorder(cen, slide, row, x)
+  cen[, reading_order := seq_len(.N), by = slide]
+  cen[, col_in_row := rowid(slide, row)]
+  cen[]
+}
+label_sections_reading <- function(ord, prefix = SECTION_PREFIX) {
+  setorder(ord, slide, reading_order)
+  ord[, section_id_positional := paste0(prefix, seq_len(.N))]
+  ord[]
+}
+write_mapping_template <- function(map_dt, path) {
+  lines <- c("## Paste this block into config_Control.yaml under  sections:  and replace the",
+             "## names on the right with the real sample / patient IDs.",
+             "section_name_mapping:",
+             sprintf("  %s: %s        # %s, n = %s cells",
+                     map_dt$section_id_placeholder, map_dt$section_id_positional,
+                     map_dt$position, format(map_dt$n, big.mark = ",")))
+  writeLines(lines, path)
+  invisible(path)
+}
+## C1, C2 ... C10 in numeric order (as text, C10 would come before C2)
+section_order <- function(x) {
+  u <- unique(as.character(x))
+  num <- suppressWarnings(as.numeric(sub(paste0("^", SECTION_PREFIX), "", u)))
+  if (!anyNA(num)) u[order(num)] else sort(u)
+}
+```
+
+```{r}
+#| label: display-helper
+#| echo: false
+## Display only: copies saved PNGs next to this page so they appear in the website.
+show_png <- function(files) {
+  files <- files[file.exists(files)]
+  if (!length(files)) return(invisible(NULL))
+  dir.create("figures_preqc", showWarnings = FALSE)
+  dest <- file.path("figures_preqc", basename(files))
+  file.copy(files, dest, overwrite = TRUE)
+  knitr::include_graphics(dest)
+}
+```
+
+## Step 1: Read the AtoMx export
+
+```{r}
+#| label: step1-read
+cfg$paths$export_dir <- resolve_export_dir(cfg); message("AtoMx export: ", cfg$paths$export_dir)
+stopifnot("export folder not found - run 00_download_Control_AtoMx_export.sh" = dir.exists(cfg$paths$export_dir))
+files <- export_files(cfg$paths$export_dir)
+print(lapply(files, basename))                                 # what the export holds
+
+seurat_file <- cfg$paths$seurat_file %||% files$seurat[1]
+if (!is.null(seurat_file) && !is.na(seurat_file) && file.exists(seurat_file)) {
+  message("reading ", seurat_file)
+  obj <- readRDS(seurat_file)
+} else {
+  message("no seuratObject*.RDS in the export: building the object from the flat files")
+  obj <- build_seurat_from_flatfiles(files, cfg$px_um, cfg$control_probe_regex)
+}
+stopifnot(inherits(obj, "Seurat"))
+```
+
+What the object holds:
+
+```{r}
+#| label: step1-inspect
+obj
+SeuratObject::Assays(obj)
+SeuratObject::Images(obj)
+head(SeuratObject::Cells(obj))
+colnames(obj[[]])
+```
+
+**What happened.** The export folder was found from the export ID saved by the download script, the files in it were listed, and the Seurat object was read. If an export has no Seurat object, an equivalent one is built from the flat files instead.
+
+**What the object holds:**
+
+| Part | Content |
+|---|---|
+| Assay `RNA` | Raw counts of every gene in every cell |
+| Assay `negprobes` | Counts of **negative control probes**, which target sequences absent from the human transcriptome; any count is non-specific background |
+| Assay `falsecode` | Counts of **false codes**, barcodes assigned to no probe; any count is a decoding error |
+| Metadata | One row per cell: FOV, position on the slide, area, total counts and other values from AtoMx |
+| Image (one per slide) | Spatial data: cell centroids, segmentation outlines, transcript positions |
+
+**What to check:** the three assays are listed, and the cell names have the form `c_<slide>_<fov>_<cell>`.
+
+## Step 2: Check that the object holds everything later steps need
+
+```{r}
+#| label: step2-validate
+missing_assays <- setdiff(cfg$required_assays, SeuratObject::Assays(obj))
+if (length(missing_assays)) stop("Missing assay(s): ", paste(missing_assays, collapse = ", "))
+
+md0 <- obj[[]]
+if (!"cell_id" %in% names(md0)) obj$cell_id <- SeuratObject::Cells(obj)      # AtoMx usually has it
+if (!"Area" %in% names(md0) && "Area.um2" %in% names(md0)) {                 # QC 04 needs pixels
+  obj$Area <- obj$Area.um2 / cfg$px_um^2; message("Area (px) computed from Area.um2")
+}
+if (!"SplitRatioToLocal" %in% names(md0)) warning("no SplitRatioToLocal column: QC 07 (FOV border) will flag NO cells")
+missing_md <- setdiff(setdiff(cfg$required_metadata, "SplitRatioToLocal"), colnames(obj[[]]))
+if (length(missing_md)) stop("Missing metadata column(s): ", paste(missing_md, collapse = ", "))
+stopifnot(!anyDuplicated(obj$cell_id), identical(SeuratObject::Cells(obj), unname(obj$cell_id)))
+message("All checks passed.")
+```
+
+**What happened.** The script would have stopped here if anything were missing. It checked that:
+
+- the three assays (`required_assays` in the configuration file) are present;
+- every metadata column the QC steps use (`required_metadata`) is present. If the cell area is given only in µm², the area in pixels is computed from it. If `SplitRatioToLocal` (used by the FOV-border QC step) is missing, a warning is given instead of stopping;
+- every cell ID is unique and identical to the Seurat cell name, in the same order. Every later step relies on this one-to-one link between metadata and counts.
+
+## Step 3: Count slides, cells and FOVs, and compare with AtoMx
+
+```{r}
+#| label: step3-slides
+obj$slide <- slide_of_cell(SeuratObject::Cells(obj))                         # "S1", "S2" ...
+name_col <- cfg$slide_name_column %||% intersect(c("Run_Tissue_name", "tissue", "slide_ID", "Run_name"), colnames(obj[[]]))[1]
+obj$slide_name <- if (!is.na(name_col)) as.character(obj[[name_col]][, 1]) else obj$slide
+slide_tab <- as.data.table(obj[[c("slide", "slide_name", "fov")]])[, .(n_cells = .N, n_fov = uniqueN(fov),
+                                                                       slide_names = paste(unique(slide_name), collapse = ", ")), by = slide]
+slide_tab
+n_fov_study <- sum(slide_tab$n_fov)
+message(nrow(slide_tab), " slide(s), ", fmt(ncol(obj)), " cells, ", n_fov_study, " FOVs (AtoMx: ",
+        cfg$expected_n_fov, " FOVs, ", fmt(cfg$expected_n_cells), " cells)")
+if (!is.null(cfg$expected_n_fov) && n_fov_study != cfg$expected_n_fov) warning("FOVs: ", n_fov_study, " found, ", cfg$expected_n_fov, " expected")
+if (!is.null(cfg$expected_n_cells) && ncol(obj) != cfg$expected_n_cells) message("cells: ", fmt(ncol(obj)), " (AtoMx reported ", fmt(cfg$expected_n_cells), ")")
+
+## slides side by side for whole-study plots
+shifts <- slide_shifts(as.data.table(obj[[c("slide", "x_slide_mm")]]), cfg$slide_gap_mm)
+obj$x_plot_mm <- obj$x_slide_mm + shifts$dx[match(obj$slide, shifts$slide)]
+obj$y_plot_mm <- obj$y_slide_mm
+```
+
+**What happened.** Each cell's slide was read from its name (`c_<slide>_<fov>_<cell>`) and stored in a new column, `slide`. Cells and FOVs were counted per slide and compared with the numbers AtoMx shows for the study (`expected_n_fov`, `expected_n_cells` in the configuration file).
+
+**What to check:** the counts in the message agree with AtoMx. A different number of FOVs gives a warning.
+
+A study can hold more than one slide, and FOV numbers start again on each slide, which is why each cell carries its slide. For plots of the whole study, slides are drawn side by side (`x_plot_mm`, `y_plot_mm`). These shifted positions are used for plots only; every calculation uses the original slide positions. With one slide, the two are identical.
+
+## Step 4: Extract the count matrices and check them
+
+```{r}
+#| label: step4-counts
+counts           <- t(get_counts(obj, "RNA"))                                # cells x genes
+negprobes_counts <- t(get_counts(obj, "negprobes"))
+falsecode_counts <- t(get_counts(obj, "falsecode"))
+dim(counts); dim(negprobes_counts); dim(falsecode_counts)
+1 - nnzero(counts) / prod(dim(counts))                                       # fraction of zeros
+
+xy <- as.matrix(obj[[c("x_slide_mm", "y_slide_mm")]]); colnames(xy) <- c("x_mm", "y_mm")
+xy_plot <- as.matrix(obj[[c("x_plot_mm", "y_plot_mm")]]); colnames(xy_plot) <- c("x_mm", "y_mm")
+stopifnot(all(is.finite(xy)))
+
+stopifnot(identical(rownames(counts), SeuratObject::Cells(obj)), identical(rownames(negprobes_counts), SeuratObject::Cells(obj)),
+          identical(rownames(falsecode_counts), SeuratObject::Cells(obj)), identical(rownames(xy), SeuratObject::Cells(obj)))
+stopifnot("RNA totals differ from nCount_RNA"             = all(rowSums(counts) == obj$nCount_RNA),
+          "negprobe totals differ from nCount_negprobes"  = all(rowSums(negprobes_counts) == obj$nCount_negprobes),
+          "falsecode totals differ from nCount_falsecode" = all(rowSums(falsecode_counts) == obj$nCount_falsecode))
+message("Integrity checks passed: identities and per-cell totals match.")
+
+obj$negmean       <- obj$nCount_negprobes / ncol(negprobes_counts)           # per-probe mean background
+obj$falsecodemean <- obj$nCount_falsecode / ncol(falsecode_counts)
+summary(obj$negmean); summary(obj$falsecodemean)
+```
+
+**What happened.**
+
+1. The raw counts of the three assays were extracted as **cells × features** matrices (one row per cell). The matrices are sparse: only non-zero counts are stored, and the fraction of zeros above shows how many entries that saves.
+2. Each cell's position on the slide (mm) was extracted.
+3. **Integrity checks:** every matrix lists the same cells, in the same order, as the object, and each cell's summed counts equal the totals AtoMx recorded (`nCount_RNA`, `nCount_negprobes`, `nCount_falsecode`).
+4. **Background per cell:** the negative-probe total of a cell, divided by the number of negative probes in the panel, gives its mean count per negative probe (`negmean`). The same was done for false codes (`falsecodemean`). These are used later by the signal-to-background QC step.
+
+**What to check:** the matrix sizes are cells × genes, cells × negative probes and cells × false codes, and the message *"Integrity checks passed"* appears.
+
+## Step 5: Check the cell positions
+
+```{r}
+#| label: step5-positions
+img_names <- SeuratObject::Images(obj); print(img_names)                     # one image per slide
+centroids_df <- rbindlist(lapply(img_names, function(im)
+  as.data.table(SeuratObject::GetTissueCoordinates(obj[[im]], which = "centroids"))[, image := im]), fill = TRUE)
+cen_ok <- isTRUE(all.equal(centroids_df$x, xy[centroids_df$cell, "x_mm"], check.attributes = FALSE)) &&
+  isTRUE(all.equal(centroids_df$y, xy[centroids_df$cell, "y_mm"], check.attributes = FALSE))
+message("centroids = x_slide_mm / y_slide_mm: ", cen_ok)
+
+fov_positions_flat <- if (length(files$fovpos)) rbindlist(lapply(files$fovpos, function(f) fread(f)[, file := basename(f)]), fill = TRUE) else NULL
+if (!is.null(fov_positions_flat)) head(fov_positions_flat)
+```
+
+**What happened.** The cell centres stored in the spatial part of the object were compared with the positions in the metadata (`x_slide_mm`, `y_slide_mm`). `TRUE` means they are identical, so the metadata positions can be used for every spatial step. The FOV positions from the flat file are shown for reference.
+
+## Step 6: Find and name the tissue sections
+
+A slide usually carries several tissue sections, but AtoMx does not record which section each cell belongs to. The sections are found here from the cell positions alone.
+
+```{r}
+#| label: step6-sections
+sc <- cfg$sections %||% list()
+
+## 1. DBSCAN on cell positions, separately on each slide -> section1, section2 ...
+obj$section_id_placeholder <- find_sections_per_slide(as.data.table(obj[[c("slide", "x_slide_mm", "y_slide_mm")]]),
+                                                      sc$eps_mm, sc$min_pts)
+n_sec <- uniqueN(obj$section_id_placeholder)
+message("DBSCAN found ", n_sec, " tissue sections")
+if (!is.null(sc$expected_n_sections) && n_sec != sc$expected_n_sections)
+  warning("Expected ", sc$expected_n_sections, " sections - adjust eps_mm")
+
+## 2. positional names C1, C2 ... in reading order
+pd  <- as.data.table(obj[[c("x_plot_mm", "y_plot_mm", "section_id_placeholder", "slide")]])
+cen <- pd[, .(x = mean(x_plot_mm), y = mean(y_plot_mm), n = .N), by = .(section_id_placeholder, slide)]
+ord <- label_sections_reading(order_sections_reading(cen, sc$row_gap_mm %||% 3))
+ord[, position := sprintf("row %d, %d from the left", row, col_in_row)]
+write_mapping_template(ord, file.path(output_dir, "section_name_mapping_template.yaml"))
+
+## 3. final names: sample names from the configuration file where given, positional names otherwise
+mapping <- setNames(ord$section_id_positional, ord$section_id_placeholder)
+cfg_map <- unlist(sc$section_name_mapping)
+if (length(cfg_map)) {
+  hit <- intersect(trimws(names(cfg_map)), names(mapping))
+  mapping[hit] <- trimws(as.character(cfg_map[hit]))
+}
+ord[, section_id_final := unname(mapping[section_id_placeholder])]
+ord[, name_source := ifelse(section_id_placeholder %in% names(cfg_map), "config", "positional")]
+obj$section_id <- unname(mapping[obj$section_id_placeholder])
+stopifnot("section_id has NA" = !anyNA(obj$section_id))
+fwrite(ord, file.path(output_dir, "section_name_audit.csv"))
+
+section_names <- section_order(obj$section_id)
+ord[, .(section = section_id_final, DBSCAN_cluster = section_id_placeholder, position, n_cells = n, name_source)]
+```
+
+```{r}
+#| label: step6-plot
+#| code-fold: true
+#| code-summary: "Code for the map"
+#| fig-width: 9
+#| fig-height: 10
+lab <- pd[, .(x = mean(x_plot_mm), y = max(y_plot_mm), n = .N), by = section_id_placeholder]
+lab[, label := paste0(mapping[section_id_placeholder], " (", sub("section", "section ", section_id_placeholder), ")\n",
+                      fmt(n), " cells")]
+pd[, section_id := factor(mapping[section_id_placeholder], levels = section_names)]
+p_sections <- ggplot(pd, aes(x_plot_mm, y_plot_mm, colour = section_id)) +
+  geom_point(size = 0.05, alpha = 0.4) +
+  geom_label(data = lab, aes(x, y, label = label), inherit.aes = FALSE,
+             size = 3, vjust = -0.15, lineheight = 0.9, fontface = "bold") +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.12))) +
+  coord_fixed(clip = "off") + theme_minimal() + theme(legend.position = "none") +
+  labs(title = paste0(length(section_names), " tissue sections"), subtitle = cfg$sample_label,
+       x = "x (mm)", y = "y (mm)")
+gsave(p_sections, file.path(plot_dirs[["sections"]], "section_overview_plot.png"), 9, 10, dpi)
+p_sections
+```
+
+**What happened.**
+
+1. **DBSCAN** grouped cells by position. Two cells less than `eps_mm` = 1 mm apart join the same group. Neighbouring cells within a section are micrometres apart, while separate sections are millimetres apart, so each group is one tissue section. With `min_pts` = 1, every cell is assigned to a section and none is left out as noise. Gene expression is not used.
+2. DBSCAN numbers its groups (`section1`, `section2` …) in an arbitrary order, so each section was renamed by its **position on the slide**: C1, C2, C3 … in reading order, rows from top to bottom and left to right within a row.
+3. Where the configuration file gives a sample name for a section (`section_name_mapping`), that name is used instead. Here none was given, so all sections carry positional names.
+
+On the map, each section is labelled with its final name, its DBSCAN cluster and its number of cells.
+
+::: {.callout-important title="Check the sections against the slide image in AtoMx"}
+- **Number of sections:** it should equal the number of tissue pieces on the slide. If one piece is split in two, increase `eps_mm`; if two pieces are joined, decrease it.
+- **Names:** C1, C2 … are positions, not sample IDs. To use sample names, open `section_name_mapping_template.yaml` (in the output folder), paste it into the configuration file under `sections:`, replace the names on the right, and run the page again.
+:::
+
+## Step 7: Summarise each section, FOV and slide
+
+```{r}
+#| label: step7-summaries
+md <- as.data.table(obj[[c("cell_id", "slide", "section_id", "fov", "x_slide_mm", "y_slide_mm", "x_plot_mm", "y_plot_mm",
+                           "Area", "nCount_RNA", "nFeature_RNA", "negmean", "falsecodemean")]])
+md[, Area.um2 := if ("Area.um2" %in% colnames(obj[[]])) obj[[]][md$cell_id, "Area.um2"] else Area * cfg$px_um^2]
+
+for (sec in section_names)
+  message(sec, ": ", fmt(sum(md$section_id == sec)), " cells, ", uniqueN(md[section_id == sec, fov]), " FOVs")
+
+fov_multi <- md[, .(n_sections = uniqueN(section_id)), by = .(slide, fov)][n_sections > 1]
+if (nrow(fov_multi)) { warning("FOVs spanning > 1 section:"); print(fov_multi) }
+
+fov_summary <- md[, .(n_cells = .N, total_transcripts = sum(nCount_RNA),
+                      mean_tx_per_cell = mean(nCount_RNA), median_tx_per_cell = median(nCount_RNA),
+                      median_cell_area_um2 = median(Area.um2),
+                      fov_x_min_mm = min(x_slide_mm), fov_x_max_mm = max(x_slide_mm),
+                      fov_y_min_mm = min(y_slide_mm), fov_y_max_mm = max(y_slide_mm),
+                      fov_x_centre_mm = mean(range(x_slide_mm)), fov_y_centre_mm = mean(range(y_slide_mm))),
+                  by = .(slide, section_id, fov)][order(slide, section_id, fov)]
+cells_per_fov_per_section <- dcast(fov_summary, slide + fov ~ section_id, value.var = "n_cells", fill = 0)
+
+section_summary <- md[, .(slide = slide[1], n_fov = uniqueN(fov), n_cells = .N, total_transcripts = sum(nCount_RNA),
+                          median_tx_per_cell = median(nCount_RNA), median_genes_per_cell = median(nFeature_RNA),
+                          median_cell_area_um2 = median(Area.um2),
+                          tissue_area_hull_mm2 = hull_area_mm2(x_slide_mm, y_slide_mm),
+                          mean_negmean = mean(negmean), mean_falsecodemean = mean(falsecodemean)),
+                      by = section_id][order(slide, section_id)]
+section_summary[, cells_per_mm2 := round(n_cells / tissue_area_hull_mm2)]
+slide_summary <- md[, .(n_sections = uniqueN(section_id), n_fov = uniqueN(fov), n_cells = .N,
+                        total_transcripts = sum(nCount_RNA), median_tx_per_cell = median(nCount_RNA)), by = slide]
+```
+
+Per section:
+
+```{r}
+#| label: step7-section-table
+section_summary[match(section_names, section_id)]
+```
+
+Per slide:
+
+```{r}
+#| label: step7-slide-table
+slide_summary
+```
+
+Per FOV (first 10 rows of `fov_summary`):
+
+```{r}
+#| label: step7-fov-table
+head(fov_summary[, .(slide, section_id, fov, n_cells, total_transcripts, mean_tx_per_cell,
+                     median_tx_per_cell, median_cell_area_um2)], 10)
+```
+
+**What happened.** Each section, slide and FOV was described with counts, sums, means and medians of the per-cell values AtoMx provides. The script also checked that no FOV spans two sections; a warning would list any that did.
+
+| Column | Meaning |
+|---|---|
+| `n_fov`, `n_cells`, `total_transcripts` | FOVs, cells and transcripts |
+| `median_tx_per_cell`, `mean_tx_per_cell` | Median and mean transcripts per cell |
+| `median_genes_per_cell` | Median number of genes detected per cell |
+| `median_cell_area_um2` | Median cell area (µm²) |
+| `tissue_area_hull_mm2` | Area of the smallest convex outline around all cells of the section. It includes any lumen or gap, so it overestimates ring-shaped tissue |
+| `cells_per_mm2` | Cells per mm² of that area; sparse sections stand out with low values |
+| `mean_negmean`, `mean_falsecodemean` | Mean background per probe (Step 4) |
+
+## Step 8: Count cells and FOVs per transcript-count band
+
+```{r}
+#| label: step8-bands
+tx_breaks <- unlist(cfg$transcript_bands$breaks); tx_colours <- unlist(cfg$transcript_bands$colours)
+md[, band := assign_tx_band(nCount_RNA, tx_breaks)]
+band_cells <- dcast(rbind(md[, .N, by = .(section_id, band)], md[, .(section_id = "All sections", N = .N), by = band]),
+                    section_id ~ band, value.var = "N", fill = 0, drop = FALSE)
+band_cells_pct <- copy(band_cells)
+lv <- levels(md$band)
+band_cells_pct[, (lv) := lapply(.SD, function(v) round(100 * v / rowSums(band_cells[, ..lv]), 2)), .SDcols = lv]
+fov_summary[, `:=`(band_mean = assign_tx_band(mean_tx_per_cell, tx_breaks), band_median = assign_tx_band(median_tx_per_cell, tx_breaks))]
+band_fov <- function(col) dcast(rbind(fov_summary[, .N, by = c("section_id", col)],
+                                      fov_summary[, .(section_id = "All sections", N = .N), by = col]),
+                                as.formula(paste("section_id ~", col)), value.var = "N", fill = 0, drop = FALSE)
+band_fov_mean <- band_fov("band_mean"); band_fov_median <- band_fov("band_median")
+fwrite(band_cells,      file.path(output_dir, "pre_QC_transcript_bands_cells_per_section.csv"))
+fwrite(band_cells_pct,  file.path(output_dir, "pre_QC_transcript_bands_pct_cells_per_section.csv"))
+fwrite(band_fov_mean,   file.path(output_dir, "pre_QC_transcript_bands_FOVs_by_FOV_mean.csv"))
+fwrite(band_fov_median, file.path(output_dir, "pre_QC_transcript_bands_FOVs_by_FOV_median.csv"))
+```
+
+::: {.panel-tabset}
+
+#### Cells per band
+
+```{r}
+#| label: step8-cells
+band_cells
+```
+
+#### % of cells per band
+
+```{r}
+#| label: step8-cells-pct
+band_cells_pct
+```
+
+#### FOVs per band (FOV mean)
+
+```{r}
+#| label: step8-fov-mean
+band_fov_mean
+```
+
+#### FOVs per band (FOV median)
+
+```{r}
+#| label: step8-fov-median
+band_fov_median
+```
+
+:::
+
+**What happened.** Cells and FOVs were counted in four bands of transcripts per cell: **0 to <50**, **50 to <100**, **100 to 200** (200 included) and **>200**. Cells are placed by their own transcript count; FOVs by the mean, or the median, transcripts per cell of the FOV. The median is less affected by a few cells with very high counts. This step describes the data and removes nothing.
+
+## Step 9: Maps for visual checks
+
+### FOVs of each section
+
+```{r}
+#| label: step9-fovs
+#| code-fold: true
+#| code-summary: "Code for these maps"
+md[, section_id := factor(section_id, levels = section_names)]
+for (sec in section_names) {
+  d <- md[section_id == sec]; fl <- fov_summary[section_id == sec]
+  p <- ggplot(d, aes(x_slide_mm, y_slide_mm, colour = factor(fov))) + geom_point(size = 0.1, alpha = 0.5, show.legend = FALSE) +
+    geom_text(data = fl, aes(fov_x_centre_mm, fov_y_centre_mm, label = fov), colour = "black", size = 2.5) +
+    coord_fixed() + theme_minimal() + labs(title = paste0(sec, " - ", fmt(nrow(d)), " cells, ", nrow(fl), " FOVs"), x = "x (mm)", y = "y (mm)")
+  gsave(p, file.path(plot_dirs[["sections"]], paste0(sec, "_spatial_by_fov.png")), 7, 7, dpi)
+}
+```
+
+```{r}
+#| label: step9-fovs-show
+#| echo: false
+#| layout-ncol: 2
+show_png(file.path(plot_dirs[["sections"]], paste0(section_names, "_spatial_by_fov.png")))
+```
+
+Each section on its own, cells coloured by FOV, with the FOV number at its centre. This shows how each section was tiled into FOVs and which FOVs lie at its edges.
+
+### Transcript-count bands, section by section
+
+```{r}
+#| label: step9-bands
+#| code-fold: true
+#| code-summary: "Code for these maps"
+for (sec in section_names) {
+  plot_tx_bands(md, fov_summary, sec, "fov", "mean", tx_breaks, tx_colours, dpi,
+                file.path(plot_dirs[["fov_mean"]], paste0(sec, "_FOV_mean_transcripts.png")))
+  plot_tx_bands(md, fov_summary, sec, "cell", breaks = tx_breaks, colours = tx_colours, dpi = dpi,
+                output_file = file.path(plot_dirs[["cell"]], paste0(sec, "_cell_transcripts.png")))
+  plot_tx_bands(md, fov_summary, sec, "fov", "median", tx_breaks, tx_colours, dpi,
+                file.path(plot_dirs[["fov_median"]], paste0(sec, "_FOV_median_transcripts.png")))
+}
+```
+
+::: {.panel-tabset}
+
+#### FOV mean
+
+```{r}
+#| label: step9-bands-mean
+#| echo: false
+#| layout-ncol: 2
+show_png(file.path(plot_dirs[["fov_mean"]], paste0(section_names, "_FOV_mean_transcripts.png")))
+```
+
+#### Each cell
+
+```{r}
+#| label: step9-bands-cell
+#| echo: false
+#| layout-ncol: 2
+show_png(file.path(plot_dirs[["cell"]], paste0(section_names, "_cell_transcripts.png")))
+```
+
+#### FOV median
+
+```{r}
+#| label: step9-bands-median
+#| echo: false
+#| layout-ncol: 2
+show_png(file.path(plot_dirs[["fov_median"]], paste0(section_names, "_FOV_median_transcripts.png")))
+```
+
+:::
+
+The tables of Step 8 drawn as maps, in the band colours (red 0 to <50, orange 50 to <100, light green 100 to 200, dark green >200):
+
+- **FOV mean** and **FOV median:** all cells of an FOV take the colour of the FOV's mean or median transcripts per cell; each FOV is labelled with its number and value. These compare FOVs.
+- **Each cell:** every cell takes the colour of its own transcript count. This shows the variation between cells within an FOV.
+
+### Transcript-count bands, whole study
+
+```{r}
+#| label: step9-study
+#| code-fold: true
+#| code-summary: "Code for these maps"
+cen_sec <- md[, .(x = mean(x_plot_mm), y = mean(y_plot_mm), n = .N), by = .(section_id, slide)]
+labs4 <- tx_band_labels(tx_breaks); cols4 <- setNames(tx_colours, labs4)
+md_f <- merge(md, fov_summary[, .(slide, section_id, fov, band_mean, band_median)], by = c("slide", "section_id", "fov"))
+for (k in list(c("band", "cells: own nCount_RNA", "03_cell_transcripts"),
+               c("band_mean", "FOV MEAN transcripts per cell", "02_FOV_mean_transcripts"),
+               c("band_median", "FOV MEDIAN transcripts per cell", "04_FOV_median_transcripts"))) {
+  n_tab <- if (k[1] == "band") table(md$band) else table(fov_summary[[k[1]]])
+  n_val <- as.integer(n_tab[labs4]); n_val[is.na(n_val)] <- 0L
+  unit  <- if (k[1] == "band") "cells" else "FOVs"
+  p <- ggplot(md_f[sample(.N)], aes(x_plot_mm, y_plot_mm, colour = .data[[k[1]]])) + geom_point(size = 0.1, shape = 16) +
+    geom_text(data = cen_sec, aes(x, y, label = section_id), inherit.aes = FALSE, fontface = "bold", size = 4) +
+    scale_colour_manual(values = cols4, labels = paste0(labs4, "  (n = ", fmt(n_val), " ", unit, ")"),
+                        drop = FALSE, name = "Transcripts\nper cell") +
+    guides(colour = guide_legend(override.aes = list(size = 4))) + coord_fixed() + theme_minimal() +
+    labs(title = paste0("Before QC: ", k[2]), subtitle = cfg$sample_label, x = "x (mm)", y = "y (mm)")
+  gsave(p, file.path(plot_dirs[[ifelse(k[1] == "band", "cell", ifelse(k[1] == "band_mean", "fov_mean", "fov_median"))]],
+                     paste0("00_all_sections_", k[3], ".png")), 12, 9, dpi)
+}
+```
+
+::: {.panel-tabset}
+
+#### FOV mean
+
+```{r}
+#| label: step9-study-mean
+#| echo: false
+show_png(file.path(plot_dirs[["fov_mean"]], "00_all_sections_02_FOV_mean_transcripts.png"))
+```
+
+#### Each cell
+
+```{r}
+#| label: step9-study-cell
+#| echo: false
+show_png(file.path(plot_dirs[["cell"]], "00_all_sections_03_cell_transcripts.png"))
+```
+
+#### FOV median
+
+```{r}
+#| label: step9-study-median
+#| echo: false
+show_png(file.path(plot_dirs[["fov_median"]], "00_all_sections_04_FOV_median_transcripts.png"))
+```
+
+:::
+
+The same three maps for all sections together. The legend gives the number of cells or FOVs in each band.
+
+## Step 10: Save everything the quality-control step needs
+
+```{r}
+#| label: step10-save
+md_save <- obj[[]]; stopifnot(identical(rownames(md_save), md_save$cell_id))
+base::saveRDS(counts,           file.path(output_dir, "counts_unfiltered.RDS"))
+base::saveRDS(negprobes_counts, file.path(output_dir, "negprobes_unfiltered.RDS"))
+base::saveRDS(falsecode_counts, file.path(output_dir, "falsecode_unfiltered.RDS"))
+base::saveRDS(md_save,          file.path(output_dir, "metadata_unfiltered.RDS"))
+base::saveRDS(xy,               file.path(output_dir, "xy_unfiltered.RDS"))
+base::saveRDS(xy_plot,          file.path(output_dir, "xy_plot_unfiltered.RDS"))
+fwrite(fov_summary,               file.path(output_dir, "fov_summary.csv"))
+fwrite(section_summary,           file.path(output_dir, "section_summary.csv"))
+fwrite(slide_summary,             file.path(output_dir, "slide_summary.csv"))
+fwrite(shifts,                    file.path(output_dir, "slide_x_shift_for_plots.csv"))
+fwrite(cells_per_fov_per_section, file.path(output_dir, "cells_per_fov_per_section.csv"))
+fwrite(data.table(n_rna_targets = ncol(counts), n_negprobes = ncol(negprobes_counts), n_falsecode = ncol(falsecode_counts)),
+       file.path(output_dir, "panel_sizes.csv"))
+base::saveRDS(obj,              file.path(output_dir, "seurat_with_sections.RDS"))   # largest file: last
+writeLines(capture.output(sessionInfo()), file.path(output_dir, "sessionInfo.txt"))
+message("All outputs saved to ", output_dir)
+```
+
+**What happened.** Everything the quality-control step reads was saved to the output folder (`paths: load_dir`). The files are listed under **Settings and files** below. `base::saveRDS()` is named explicitly because some Bioconductor packages define their own `saveRDS()`, which fails on the spatial part of the AtoMx Seurat object.
+
+## Summary
+
+```{r}
+#| label: summary
+#| echo: false
+#| results: asis
+cat(sprintf("The export holds **%s cells** in **%s FOVs** on **%s slide(s)**, in **%d tissue sections** (%s). Every cell is still present: quality control starts on the next page.",
+            fmt(ncol(obj)), fmt(sum(slide_summary$n_fov)), nrow(slide_summary), length(section_names),
+            paste(section_names, collapse = ", ")))
+```
+
+## Settings and files
+
+Everything this page depends on, besides the AtoMx export itself.
+
+### Folders
+
+```
+<script folder>/                    /Users/.../Cosmx_analysis/Unsupervised_clustering_latest/Control
+├── Control_Script1_Loading.R       the script this page follows
+├── config_Control.yaml             paths and settings
+└── functions_Control.R             helper functions
+
+<results folder>/                   = paths: results_root
+├── AtoMx_<export ID>/              the export (previous page)
+├── AtoMx_export_details/
+│   └── export_name.txt             the export ID; Step 1 uses it to find the export
+└── Loading/                        = paths: load_dir; everything this page writes
+```
+
+In the set-up code at the top of the page, `script_dir` is the script folder. Change it to your own path.
+
+### The configuration file: `config_Control.yaml`
+
+All paths and settings are kept in one YAML file, written by hand. The scripts themselves hold no dataset-specific values, so another dataset needs only a different configuration file. The settings used on this page are:
+
+```yaml
+sample_label: "Control CosMx (Control samples Tom, AC20260629_C4)"
+
+paths:
+  results_root: "/Volumes/Untitled 2/Celltyping_Dec/Control"
+  export_dir:   null
+  seurat_file:  null
+  load_dir:     "/Volumes/Untitled 2/Celltyping_Dec/Control/Loading"
+
+plot_dpi: 300
+px_um: 0.120280945
+control_probe_regex: "^(FalseCode|SystemControl|NegPrb|Negative)"
+
+required_assays: ["RNA", "negprobes", "falsecode"]
+required_metadata: ["fov", "x_slide_mm", "y_slide_mm", "Area", "nCount_RNA", "nFeature_RNA",
+                    "nCount_negprobes", "nCount_falsecode", "SplitRatioToLocal"]
+expected_n_fov: 150
+expected_n_cells: 70316
+
+slide_name_column: null
+slide_gap_mm: 2
+
+sections:
+  eps_mm: 1
+  min_pts: 1
+  expected_n_sections: null
+  section_name_mapping: null
+
+transcript_bands:
+  breaks:  [50, 100, 200]
+  colours: ["#D7191C", "#FDAE61", "#A6D96A", "#1A9641"]
+```
+
+| Setting | Value here, and where it comes from | Step |
+|---|---|---|
+| `sample_label` | Name shown on the maps; free text | 6, 9 |
+| `paths: results_root` | Folder holding the export and `AtoMx_export_details/`; chosen when downloading | 1 |
+| `paths: export_dir`, `seurat_file` | `null`: found automatically (the export from `export_name.txt`, the Seurat object inside it) | 1 |
+| `paths: load_dir` | Output folder of this page; chosen | all |
+| `plot_dpi` | Resolution of saved maps: 300 | 6, 9 |
+| `px_um` | Size of one CosMx image pixel: 0.120280945 µm. Converts cell areas and positions between pixels and µm | 1, 2, 7 |
+| `control_probe_regex` | Names of the control probes in AtoMx; used only when the object has to be built from the flat files | 1 |
+| `required_assays`, `required_metadata` | What the later QC steps need; checked in Step 2 | 2 |
+| `expected_n_fov`, `expected_n_cells` | **Copied by hand from the study summary in AtoMx** (150 non-empty FOVs, 70,316 cells) before the script was run. They are not computed: Step 3 compares the export against them. Set them to `null` to skip the check | 3 |
+| `slide_name_column` | `null`: the slide name is taken from the first of `Run_Tissue_name`, `tissue`, `slide_ID`, `Run_name` present | 3 |
+| `slide_gap_mm` | Gap between slides on whole-study maps: 2 mm | 3 |
+| `sections: eps_mm`, `min_pts` | DBSCAN settings: 1 mm and 1 (see Step 6) | 6 |
+| `sections: expected_n_sections` | `null`: no check. Set it to the number of tissue pieces seen in AtoMx to get a warning if DBSCAN finds a different number | 6 |
+| `sections: section_name_mapping` | `null`: positional names C1, C2 … are used (see Step 6) | 6 |
+| `sections: label_prefix`, `row_gap_mm` | Not set, so the defaults apply: names start with `C`, and a new row of sections starts after a 3 mm vertical gap | 6 |
+| `transcript_bands` | Band limits (50, 100, 200 transcripts per cell) and their colours | 8, 9 |
+
+The settings as R read them:
+
+```{r}
+#| label: settings-read
+str(cfg[c("sample_label", "paths", "px_um", "required_assays", "required_metadata",
+          "expected_n_fov", "expected_n_cells", "slide_gap_mm", "sections", "transcript_bands")])
+```
+
+### The set-up code
+
+The folded code at the top of the page:
+
+1. **Loads the packages:** `Seurat` and `SeuratObject` (the Seurat object), `Matrix` (sparse count matrices), `data.table` (tables and per-group summaries), `dbscan` (DBSCAN in Step 6), `ggplot2` (maps) and `yaml` (configuration file). Seurat functions are written as `SeuratObject::Assays()`, because some Bioconductor packages define functions with the same names.
+2. **Reads the configuration file and the functions file** from `script_dir`.
+3. **Checks the functions file:** if an older `functions_Control.R` lacks a function this page needs, it stops at once and names it.
+4. **Creates the output folders** inside `load_dir`.
+5. **Defines the section-naming rules** used in Step 6: names in reading order (`order_sections_reading()`, `label_sections_reading()`), the template for sample names (`write_mapping_template()`), and numeric ordering, so that C10 comes after C9 (`section_order()`).
+
+### Helper functions from `functions_Control.R`
+
+| Function | What it does | Step |
+|---|---|---|
+| `resolve_export_dir()` | Finds the export: `paths: export_dir` if set, else `AtoMx_<export ID>` from `export_name.txt`, else the newest `AtoMx_*` folder | 1 |
+| `export_files()` | Lists the Seurat object and the flat files in the export | 1 |
+| `build_seurat_from_flatfiles()` | Builds a Seurat object from the flat files; only used if the export has none | 1 |
+| `get_counts()` | Extracts the raw counts of one assay, whichever Seurat version wrote the object | 4 |
+| `slide_of_cell()` | Reads the slide from the cell name `c_<slide>_<fov>_<cell>` | 3 |
+| `slide_shifts()` | Places slides side by side for whole-study maps | 3 |
+| `find_sections_per_slide()` | Runs DBSCAN on cell positions, slide by slide | 6 |
+| `hull_area_mm2()` | Area of the convex outline around a section's cells | 7 |
+| `tx_band_labels()`, `assign_tx_band()` | Labels of the transcript-count bands, and the band of each value | 8, 9 |
+| `plot_tx_bands()` | Map of one section coloured by band | 9 |
+| `fmt()`, `gsave()` | Number formatting (70316 → 70,316); saving maps as PNG | all |
+
+```{r}
+#| eval: false
+#| code-fold: true
+#| code-summary: "Code of these functions, as in functions_Control.R"
+`%||%` <- function(a, b) if (is.null(a) || length(a) == 0 || (length(a) == 1 && is.na(a))) b else a
+fmt <- function(n) format(n, big.mark = ",", scientific = FALSE, trim = TRUE)
+gsave <- function(p, file, width, height, dpi = 300) {
+  dir.create(dirname(file), recursive = TRUE, showWarnings = FALSE)
+  ggsave(file, p, width = width, height = height, dpi = dpi, bg = "white", limitsize = FALSE)
+  invisible(file)
+}
+find_file <- function(dir, pattern, required = TRUE, what = pattern) {
+  hit <- list.files(dir, pattern = pattern, recursive = TRUE, full.names = TRUE, ignore.case = TRUE)
+  if (!length(hit) && required) stop("no file matching '", what, "' in ", dir)
+  hit
+}
+get_counts <- function(o, assay) {
+  x <- tryCatch(SeuratObject::LayerData(o, assay = assay, layer = "counts"), error = function(e) NULL)
+  if (is.null(x)) x <- tryCatch(SeuratObject::GetAssayData(o, assay = assay, slot = "counts"), error = function(e) NULL)
+  if (is.null(x)) x <- tryCatch(o@assays[[assay]]@counts, error = function(e) NULL)
+  if (is.null(x)) stop("no counts for assay ", assay)
+  as(x, "CsparseMatrix")
+}
+resolve_export_dir <- function(cfg) {
+  if (!is.null(cfg$paths$export_dir) && nzchar(cfg$paths$export_dir)) return(cfg$paths$export_dir)
+  root <- cfg$paths$results_root
+  idf  <- file.path(root, "AtoMx_export_details", "export_name.txt")
+  if (file.exists(idf)) {
+    d <- file.path(root, paste0("AtoMx_", readLines(idf, n = 1)))
+    if (dir.exists(d)) return(d)
+  }
+  d <- list.dirs(root, recursive = FALSE)
+  d <- d[grepl("^AtoMx_", basename(d)) & basename(d) != "AtoMx_export_details"]
+  if (!length(d)) stop("no AtoMx_<export id> folder in ", root, " - run 00_download_Control_AtoMx_export.sh first")
+  if (length(d) > 1) { d <- d[order(file.mtime(d), decreasing = TRUE)]; message("several AtoMx_ folders - using the newest: ", basename(d[1])) }
+  d[1]
+}
+export_files <- function(export_dir) {
+  f <- function(p) find_file(export_dir, p, required = FALSE)
+  list(seurat   = f("seuratObject.*\\.rds$"),
+       tx       = f("_tx_file\\.csv(\\.gz)?$"),
+       meta     = f("_metadata_file\\.csv(\\.gz)?$"),
+       expr     = f("_exprMat_file\\.csv(\\.gz)?$"),
+       fovpos   = f("_fov_positions_file\\.csv(\\.gz)?$"),
+       polygons = f("polygons\\.csv(\\.gz)?$"))
+}
+slide_of_cell <- function(cell_id) {
+  p <- tstrsplit(cell_id, "_", fixed = TRUE)
+  if (length(p) >= 4 && all(p[[1]] == "c")) return(paste0("S", p[[2]]))
+  rep("S1", length(cell_id))
+}
+slide_shifts <- function(md, gap_mm = 2) {
+  r <- as.data.table(md)[, .(xmin = min(x_slide_mm), xmax = max(x_slide_mm)), by = slide][order(slide)]
+  r[, dx := 0]
+  if (nrow(r) > 1) for (k in 2:nrow(r)) r$dx[k] <- (r$xmax[k - 1] + r$dx[k - 1]) + gap_mm - r$xmin[k]
+  r[, .(slide, dx)]
+}
+find_sections_per_slide <- function(md, eps_mm, min_pts) {
+  out <- character(nrow(md)); slides <- sort(unique(md$slide))
+  for (s in slides) {
+    i <- which(md$slide == s)
+    cl <- dbscan::dbscan(cbind(md$x_slide_mm[i], md$y_slide_mm[i]), eps = eps_mm, minPts = min_pts)$cluster
+    out[i] <- paste0(if (length(slides) > 1) paste0(s, "_") else "", "section", cl)
+  }
+  out
+}
+hull_area_mm2 <- function(x, y) {
+  if (length(x) < 3) return(0)
+  h <- chull(x, y); xs <- x[h]; ys <- y[h]
+  abs(sum(xs * c(ys[-1], ys[1]) - c(xs[-1], xs[1]) * ys)) / 2
+}
+tx_band_labels <- function(breaks) {
+  b <- breaks; n <- length(b)
+  mid <- if (n > 2) paste0(b[1:(n - 2)], " to <", b[2:(n - 1)]) else character(0)
+  c(paste0("0 to <", b[1]), mid, paste0(b[n - 1], " to ", b[n]), paste0(">", b[n]))
+}
+assign_tx_band <- function(x, breaks) {
+  labs <- tx_band_labels(breaks); nb <- length(breaks)
+  k <- findInterval(x, breaks[-nb]) + 1
+  k[x > breaks[nb]] <- nb + 1
+  factor(labs[k], levels = labs)
+}
+plot_tx_bands <- function(md, fov_summary, sec, level = c("fov", "cell"), statistic = "mean",
+                          breaks, colours, dpi = 300, output_file) {
+  level <- match.arg(level)
+  d <- copy(md[section_id == sec]); if ("band" %in% names(d)) d[, band := NULL]
+  labs <- tx_band_labels(breaks); cols <- setNames(colours, labs)
+  if (level == "fov") {
+    fs <- fov_summary[section_id == sec]
+    v  <- fs[[paste0(statistic, "_tx_per_cell")]]
+    d  <- merge(d, data.table(fov = fs$fov, band = assign_tx_band(v, breaks)), by = "fov")
+    lab <- fs[, .(x = fov_x_centre_mm, y = fov_y_centre_mm, label = paste0(fov, "\n", round(v)))]
+    ttl <- paste0(sec, ": FOV ", statistic, " transcripts per cell (all cells of an FOV share its colour)")
+    n_tab <- table(assign_tx_band(v, breaks)); unit <- "FOVs"
+  } else {
+    d[, band := assign_tx_band(nCount_RNA, breaks)]
+    lab <- NULL
+    ttl <- paste0(sec, ": transcripts in each cell (own nCount_RNA)")
+    n_tab <- table(d$band); unit <- "cells"
+  }
+  leg <- paste0(labs, "  (n = ", fmt(as.integer(n_tab[labs])), " ", unit, ")")
+  p <- ggplot(d, aes(x_slide_mm, y_slide_mm, colour = band)) +
+    geom_point(size = 0.25, shape = 16) +
+    scale_colour_manual(values = cols, breaks = labs, labels = leg, drop = FALSE, name = "Transcripts\nper cell") +
+    guides(colour = guide_legend(override.aes = list(size = 4))) + coord_fixed() + theme_minimal() +
+    labs(title = ttl, subtitle = paste0(fmt(nrow(d)), " cells, median ", median(d$nCount_RNA), " transcripts per cell"),
+         x = "x (mm)", y = "y (mm)")
+  if (!is.null(lab)) p <- p + geom_text(data = lab, aes(x, y, label = label), inherit.aes = FALSE, size = 1.8, lineheight = 0.8)
+  gsave(p, output_file, 9, 8, dpi)
+}
+## build_seurat_from_flatfiles() is also in functions_Control.R; it is used only when an export has no Seurat object.
+```
+
+### Files written by this page (in `Loading/`)
+
+| File | Content | Used by |
+|---|---|---|
+| `seurat_with_sections.RDS` | The AtoMx Seurat object, unfiltered, with the new columns `slide`, `slide_name`, `x_plot_mm`, `y_plot_mm`, `negmean`, `falsecodemean`, `section_id_placeholder`, `section_id` | Quality control |
+| `counts_unfiltered.RDS` | Cells × genes raw counts | Quality control |
+| `negprobes_unfiltered.RDS`, `falsecode_unfiltered.RDS` | Cells × control-probe counts | Quality control |
+| `metadata_unfiltered.RDS` | Per-cell metadata with the new columns | Quality control |
+| `xy_unfiltered.RDS`, `xy_plot_unfiltered.RDS` | Cell positions (mm): on the slide, and side by side for maps | Quality control, maps |
+| `panel_sizes.csv` | Number of genes, negative probes and false codes in the panel | Signal-to-background QC |
+| `section_summary.csv`, `slide_summary.csv`, `fov_summary.csv`, `cells_per_fov_per_section.csv` | Step 7 tables | Reporting |
+| `pre_QC_transcript_bands_*.csv` | Step 8 tables | Reporting |
+| `section_name_audit.csv`, `section_name_mapping_template.yaml` | Section names and positions; template for sample names | Naming sections |
+| `slide_x_shift_for_plots.csv` | x shift of each slide on whole-study maps | Maps |
+| `sessionInfo.txt` | R and package versions | Reproducibility |
+| `spatial_plots/` | All maps of Steps 6 and 9 | Visual checks |

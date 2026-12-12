@@ -1,0 +1,41 @@
+## =============================================================================
+## _quarto.yml - turns the .qmd pages of this folder into ONE website (a Quarto "book")
+## Render (makes the HTML pages in docs/):  quarto render
+## Preview while editing:                   quarto preview
+## =============================================================================
+project:
+  type: book
+  output-dir: docs          # the HTML website is written here; GitHub Pages can serve this folder
+
+book:
+  title: "CosMx SMI analysis workbook"
+  author: "<your name>"     # <- change here
+  date: today
+  search: true
+  chapters:
+    - index.qmd
+    - part: "TAA CosMx analysis"
+      chapters:
+        # - control_overview.qmd              # your page that describes the dataset
+        - 01_atomx_export.qmd
+        - 02_loading_preqc_exploration.qmd
+        - 03_quality_control.qmd
+        - 04_unsupervised_insitutype.qmd
+        # - 03_quality_control.qmd            # next steps: one .qmd per script
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-copy: true
+    code-overflow: wrap
+    df-print: kable
+    fig-align: center
+
+execute:
+  freeze: auto        # each page is run once; re-run only when its .qmd changes
+  echo: true
+  message: true
+  warning: true

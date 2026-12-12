@@ -1,0 +1,99 @@
+# =============================================================================
+# config_Control.yaml - every path and setting of the Control scripts
+# Lives in: Cosmx_analysis/Unsupervised_clustering_latest/Control/config_Control.yaml
+# Same QC settings as the TAA run (config_TAA.yaml); only the study, the paths and QC 08 (-1) differ.
+# Read by: Control_Script1_Loading.R, Control_Script2_QC_03_to_09.R, Control_Script3_QC_two_versions_and_objects.R,
+#          Control_Script4_transcript_bands_xy.R, Control_Script5_PreQC_and_flagged_xy_plots.R
+# =============================================================================
+
+sample_label: "Control CosMx (Control samples Tom, AC20260629_C4)"
+condition: "Control"                   # 'condition' column of every cell in the filtered objects
+
+# ---- input / output locations: everything inside Cosmx_/Control ----
+paths:
+  results_root:  "/Volumes/Untitled 2/Celltyping_Dec/Control"
+  # null = the AtoMx_<export id> folder inside results_root (written by 00_download_Control_AtoMx_export.sh)
+  export_dir:    null
+  seurat_file:   null                  # null = the seuratObject*.RDS found in export_dir
+  load_dir:      "/Volumes/Untitled 2/Celltyping_Dec/Control/Loading"
+  qc_dir:        "/Volumes/Untitled 2/Celltyping_Dec/Control/QC_03_to_09"
+  qc_counts_dir: "/Volumes/Untitled 2/Celltyping_Dec/Control"     # the two version folders sit here
+
+plot_dpi: 300
+px_um: 0.120280945
+control_probe_regex: "^(FalseCode|SystemControl|NegPrb|Negative)"
+
+# ---- checks on the Seurat object ----
+required_assays: ["RNA", "negprobes", "falsecode"]
+required_metadata: ["fov", "x_slide_mm", "y_slide_mm", "Area", "nCount_RNA", "nFeature_RNA",
+                    "nCount_negprobes", "nCount_falsecode", "SplitRatioToLocal"]
+expected_n_fov: 150                                          # AtoMx: 150 non-empty FOVs
+expected_n_cells: 70316                                      # AtoMx: 70,316 cells
+
+slide_name_column: null
+slide_gap_mm: 2
+
+# ---- tissue sections by DBSCAN (Control: eps 1 mm, minPts 1) ----
+sections:
+  eps_mm: 1
+  min_pts: 1
+  expected_n_sections: null
+  # names are positional (S1_sec01 ...) until filled here; template written to Loading/section_name_mapping_template.yaml
+  section_name_mapping: null
+
+area_bin_mm: 0.05
+genes_to_show: ["ACTA2", "MYH11", "PECAM1", "CD68", "COL1A1"]
+save_polygons: true
+save_per_section_files: true
+
+transcript_bands:
+  breaks:  [50, 100, 200]
+  colours: ["#D7191C", "#FDAE61", "#A6D96A", "#1A9641"]
+
+transcript_band_plots:
+  out_subdir: "00_transcripts_per_cell_and_FOV_xy"           # inside paths: qc_counts_dir
+  breaks:  [5, 10, 20, 50, 100, 200]
+  colours: ["#7B00D4", "#E6194B", "#F58231", "#FFC000", "#2CA02C", "#00B8E6", "#000000"]
+  fov_statistic: "mean"
+  point_size_slide: 0.35
+  point_size_section: 0.9
+
+# ---- QC 03-09, same values as TAA / AAA ----
+qc:
+  low_counts:
+    count: 10
+    q_cap: 0.05
+  area_threshold_px: 30000
+  fov_qc:
+    utils_url: "https://raw.githubusercontent.com/Nanostring-Biostats/CosMx-Analysis-Scratch-Space/Main/_code/FOV%20QC/FOV%20QC%20utils.R"
+    barcodes_url: "https://raw.githubusercontent.com/Nanostring-Biostats/CosMx-Analysis-Scratch-Space/Main/_code/FOV%20QC/barcodes_by_panel.RDS"
+    barcode_panel: "Hs_6k"
+  ncount_nfeature:
+    n_sd: 2.5
+  fov_border:
+    split_ratio_threshold: 0.5
+  sbr:
+    neg_assay: "negprobes"
+    bandwidth: 0.010
+    weight_cutoff: 0.08
+    max_neighbours: 100
+    epsilon: 1.0e-9
+    thresholds: [0, -1]                                      # both computed; Control versions USE -1
+  proseg:
+    binary: "~/.cargo/bin/proseg"
+    pixel_size_um: 0.12028
+    purity_threshold: 0.5
+    min_transcripts_eval: 3
+    coord_tolerance_um: 0.05
+    max_transcript_nucleus_distance: null
+    n_threads: null
+    rerun_proseg: false
+    min_pct_tx_matched: 90
+  descriptive:
+    n_neighbours: 50
+
+# ---- the TWO Control versions (defined in Control_Script3 CHUNK 1; listed here for reference) ----
+#   QC03_04_05_06_07_08_minus_one_09_10counts_5pct   QC 03 min(10, 5th pct) per section; QC 08 log2(SBR) < -1
+#   QC03_04_05_06_07_08_minus_one_09_200counts       QC 03 nCount_RNA < 200;               QC 08 log2(SBR) < -1
+transcript_plots_qc03_also: true
+build_objects: true

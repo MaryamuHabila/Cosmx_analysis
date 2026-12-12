@@ -1,0 +1,12 @@
+# Preface {.unnumbered}
+
+This workbook documents the analysis of CosMx® Spatial Molecular Imager (SMI) data, step by step. Each page shows the code that was run, the results it produced, and what each step does.
+
+| Page | What it covers | Script |
+|---|---|---|
+| Retrieving the AtoMx export | Downloading the processed data from AtoMx | `00_download_TAA_AtoMx_export.sh` |
+| Data loading and pre-QC exploration | Reading the export into R, checking it, finding the tissue sections and describing the data before quality control | `TAA_Script1_Loading.R` |
+| Quality control | Flagging low-quality cells with QC 03 to QC 09, tissue section by tissue section, and removing them; QC 03 at 200 transcripts, with 100 and 50 explored | `TAA_Script2_Quality_Control.R` |
+| Unsupervised clustering | Unsupervised InSituType clustering of the QC-filtered cells, number of clusters chosen from the data, clusters read with the marker genes of 17 cell types | `TAA_Script4_Unsupervised_InSituType.R` |
+
+All paths and settings are kept in one configuration file (`config_TAA.yaml`) and the helper functions in one functions file (`functions_TAA.R`). Both are described at the end of the page that first uses them. To apply the same workflow to another dataset, change the configuration file; the scripts stay the same.
