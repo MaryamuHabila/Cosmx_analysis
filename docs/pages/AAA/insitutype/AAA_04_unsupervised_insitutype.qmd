@@ -1,0 +1,2186 @@
+---
+title: "Unsupervised clustering with InSituType"
+subtitle: "Grouping the QC-filtered AAA cells by their expression alone, then reading the clusters with the marker genes of 17 aortic cell types"
+---
+
+This page follows the clustering of the **AAA** cells kept by the Quality control page (QC combination **`QC03_04_05_06_07_08_09_200counts`**: QC 03 at 200 transcripts and QC 08 at log2(SBR) < 0). It explains what was run and why, shows every result the run produced once, and explains how to read each one. Settings, folders and files are listed under **Settings and files** at the end of the page.
+
+## What this page does
+
+### InSituType in one paragraph
+
+InSituType is a cell-typing method written for single-cell spatial transcriptomics such as CosMx ([Danaher et al., bioRxiv 2022](https://doi.org/10.1101/2022.10.19.512902); R package on [GitHub](https://github.com/Nanostring-Biostats/InSituType)). CosMx cells have far fewer transcripts than cells in single-cell RNA sequencing, and part of every count is non-specific background, which the negative-control probes measure. InSituType does not reduce each cell to a few principal components. Instead it uses a **likelihood model**: for every cell and every candidate cell type, it asks how likely the cell's observed count of *every* gene would be if the cell belonged to that type. Each count is modelled with a negative binomial distribution. Its mean is the cell type's expression profile, scaled to the size of the cell, **plus the background expected in that cell**. Every gene adds a little evidence, and the cell is assigned to the type under which its whole profile is most likely.
+
+### Three ways to run InSituType
+
+| Mode | What you give it | What it does | When to use it |
+|---|---|---|---|
+| **Supervised** (`insitutypeML`) | Reference profiles of known cell types (e.g. from a single-cell atlas) | Assigns each cell to the reference type under which it is most likely (a Bayes classifier). No new types can appear. | The tissue's cell types are known and well represented in a reference measured in a similar way |
+| **Semi-supervised** (`insitutype` with reference profiles) | Reference profiles, plus a number of extra clusters | Keeps the reference types and learns new clusters for cells that fit none of them | Most types are known, but some cells may be new or missing from the reference |
+| **Unsupervised** (`insitutype` without reference) | Only the data and a number of clusters | Learns the cluster profiles from the data themselves (an Expectation-Maximisation algorithm) | No suitable reference exists, or the tissue may hold cell states that references lack |
+
+### Why unsupervised clustering here
+
+Aortic tissue, and above all aneurysmal tissue, holds cell states that reference atlases describe only partly (for example modulated or "synthetic" smooth muscle cells and fibromyocytes, described by Li et al. 2020). The available references are also measured differently: they come from dissociated cells or nuclei sequenced for the whole transcriptome, whereas CosMx measures about 6,000 genes in intact tissue sections. A supervised run would force every cell into one of the reference types, even when it fits none of them well.
+
+The unsupervised run lets the cells form their own groups. The clusters are then **named afterwards**, by comparing them with the marker genes of 17 aortic cell types (second half of this page). The names come from evidence in the data, rather than being imposed beforehand.
+
+::: {.callout-important title="How the clustering was run"}
+InSituType is an R package. The clustering on this page is done by the Python script **`unsupervised_insitutype_AAA_200counts_allgenes.py`**, which re-implements InSituType's **unsupervised** algorithm in Python. It uses the same likelihood model (negative binomial, size = 10, a background for each cell, cohort-specific priors) and the same steps (random starts on subsamples, then refinement, then all cells). The script states that its results are not bit-identical to the R package.
+
+The input is the object written by the Quality control page after the flagged cells were removed: **`seurat_QC_filtered_removed_QC03_04_05_06_07_08_09_200counts.RDS`**. The R script **`AAA_Script4_Unsupervised_InSituType.R`** starts the Python script on this object, waits for it to finish, and then makes every table and plot of this page. The clustering takes hours, so it is **not run by this page**: run the R script first, then render this page, which reads the results the R script left.
+:::
+
+**How each step is shown.** Every step gives (1) what was done and why, (2) the Python code that did it, folded under a "Python code" line you can open, and (3) the result with a short explanation. Where the same result can be drawn in several ways, the views are on clickable tabs side by side instead of one under the other.
+
+```{r}
+#| label: setup
+#| code-fold: true
+#| code-summary: "Set-up code: the input (the QC-filtered cells), the results folder and the scripts"
+#| message: false
+#| warning: false
+suppressPackageStartupMessages({ library(data.table); library(ggplot2); library(yaml) })
+
+## ---- input, results folder and scripts
+study      <- "AAA"
+qc_tag     <- "QC03_04_05_06_07_08_09_200counts"                                # QC combination (Quality control page)
+script_dir <- "/Users/maryamuhabilausman/Desktop/Cosmx_analysis/Unsupervised_clustering_latest/AAA"   # <- change here: folder holding config_AAA.yaml
+cfg        <- read_yaml(file.path(script_dir, "config_AAA.yaml"), fileEncoding = "UTF-8")
+qc_dir     <- file.path(cfg$paths$qc_counts_dir, qc_tag)                                   # written by the Quality control page
+in_file    <- file.path(qc_dir, paste0("seurat_QC_filtered_removed_", qc_tag, ".RDS"))     # INPUT: QC-filtered cells
+res_dir    <- file.path(qc_dir, "InSituType_unsupervised_allgenes")                        # results of the clustering
+py_file    <- "/Users/maryamuhabilausman/Desktop/Cosmx_analysis/Unsupervised_clustering_latest/terminal/unsupervised_insitutype_AAA_200counts_allgenes.py"   # <- change here: the clustering script
+## the finished run that is named here. Given: the clustering is NOT started and nothing in its folder is deleted; its folder
+## (the folder holding N14) is used as the results folder. "" = the run made by this script in res_dir.
+n_dir_use  <- "/Volumes/Untitled 2/Celltyping_Dec/AAA/QC03_04_05_06_07_08_09_200counts/Results/N14"   # <- change here
+if (nzchar(n_dir_use)) res_dir <- dirname(n_dir_use)
+caps_shown <- c(12, 18)                                # dot-plot caps (%) shown on this page
+dpi        <- 300
+fmt        <- function(n) format(n, big.mark = ",", scientific = FALSE, trim = TRUE)
+safe_name  <- function(x) gsub("[^A-Za-z0-9]+", "_", x)       # as in the Python script
+```
+
+```{r}
+#| label: results
+#| code-fold: true
+#| code-summary: "Set-up code: reading the finished run, and the explanation of the number of clusters"
+#| message: false
+#| warning: false
+ev_dir <- file.path(res_dir, "00_choose_n_evidence")
+if (nzchar(n_dir_use)) {                                       # the finished run given at the top
+  stopifnot("n_dir_use not found" = dir.exists(n_dir_use))
+  n_dir  <- n_dir_use
+  n_used <- as.integer(sub("^N", "", basename(n_dir)))
+} else {
+  stopifnot("no finished clustering in res_dir - run the R script AAA_Script4_Unsupervised_InSituType.R first" =
+              file.exists(file.path(res_dir, "RUN_COMPLETE.txt")))
+  chosen <- readLines(file.path(ev_dir, "chosen_n_report.txt"))
+  n_used <- as.integer(sub("^chosen n = ", "", chosen[1]))     # number of clusters chosen by the run
+  n_dir  <- file.path(res_dir, paste0("N", n_used))
+}
+stopifnot("no N<n> folder for the chosen number of clusters" = dir.exists(n_dir))
+params <- fread(file.path(n_dir, "parameters.csv"))
+par_v  <- function(p) params[parameter == p, value]
+r_out  <- file.path(n_dir, "09_R_simplified_heatmaps_and_tables")   # written by this page
+dir.create(r_out, recursive = TRUE, showWarnings = FALSE)
+
+## the number of clusters: how the run chose it, told from evidence_per_n.csv
+ev_file <- file.path(ev_dir, "evidence_per_n.csv")
+ev <- if (file.exists(ev_file)) fread(ev_file) else NULL
+n_story <- function(short = FALSE) {
+  cand <- par_v("n_candidates"); genes <- fmt(as.integer(par_v("n_genes")))
+  if (is.null(ev) || !n_used %in% ev$n)
+    return(sprintf("The number of clusters was set by hand to **%d** (`--n-override`), so no candidate range was compared.", n_used))
+  shortfall <- function(r) {                     # which of the three checks a candidate did not meet, in words
+    x <- character(0)
+    if (!is.na(r$z_vs_prev) && r$z_vs_prev < 2)
+      x <- c(x, sprintf("adding clusters no longer explained the held-out cells clearly better (gain z = %.2f, where 2 marks a clear gain)", r$z_vs_prev))
+    if (!is.na(r$ARI_between_seeds) && r$ARI_between_seeds < 0.6)
+      x <- c(x, sprintf("the two random seeds agreed only partly on how the cells should be grouped (adjusted Rand index %.2f, where 0.6 marks a reproducible grouping)", r$ARI_between_seeds))
+    if (r$min_distinct_genes < 3)
+      x <- c(x, sprintf("at least one cluster had fewer than 3 genes of its own (the weakest had %d)", r$min_distinct_genes))
+    paste(x, collapse = ", and ")
+  }
+  i <- match(n_used, ev$n); ok <- as.logical(ev$pass_all)
+  cand_txt <- gsub(",", ", ", cand)
+  intro <- sprintf(paste0("A range of candidate numbers (%s) was tested, because the number of cell populations in the %s tissue is not ",
+                          "known in advance: the smallest numbers separate only the main cell classes of the aortic wall, the larger ones ",
+                          "also split those classes into states. "), cand_txt, study)
+  if (all(ok)) {
+    why <- sprintf(paste0("Every candidate met all three checks, so **%d clusters**, the largest number in the range, was the best fit ",
+                          "with all %s panel genes: each step up explained new cells better, was reproduced by a second random seed ",
+                          "and gave every cluster genes of its own."), n_used, genes)
+  } else if (ok[i]) {
+    why <- sprintf(paste0("**%d clusters** was the best fit with all %s panel genes: it is the largest number in the range at which ",
+                          "the grouping explained new cells better, was reproduced by a second random seed and gave every cluster genes ",
+                          "of its own. At %d clusters %s, so dividing the cells further would have added clusters that the data do not define."),
+                   n_used, genes, ev$n[i + 1], shortfall(ev[i + 1]))
+  } else {                                       # the smallest candidate is kept as the most conservative grouping
+    more <- ev[n > n_used]
+    larger_ok <- nrow(more) > 0 && any(as.logical(more$pass_all))
+    ari_txt <- ""
+    if (nrow(more) && any(!is.na(more$ARI_between_seeds))) {
+      r <- range(more$ARI_between_seeds, na.rm = TRUE)
+      ari_txt <- if (diff(r) < 0.005) sprintf(" (agreement between seeds %.2f)", r[1]) else sprintf(" (agreement between seeds %.2f to %.2f)", r[1], r[2])
+    }
+    if (!larger_ok) {
+      why <- sprintf(paste0("**%d clusters** was the best fit with all %s panel genes. It is the smallest number in the range, and none of ",
+                            "the larger numbers gave a grouping that met all three checks%s, so dividing the cells more finely was not ",
+                            "supported by the data. Even at %d clusters %s; the run keeps the smallest candidate in this situation ",
+                            "because it is the most conservative grouping."),
+                     n_used, genes, ari_txt, n_used, shortfall(ev[i]))
+    } else {
+      why <- sprintf(paste0("**%d clusters** was kept, the smallest number in the range, with all %s panel genes. At %d clusters %s. ",
+                            "The run only moves up the range from a grouping that meets all three checks, so it kept %d clusters as the ",
+                            "most conservative grouping. Larger numbers that met the checks on their own (%s) can be made for comparison ",
+                            "with the option `--extra-n`."),
+                     n_used, genes, n_used, shortfall(ev[i]), n_used, paste(more[as.logical(pass_all), n], collapse = ", "))
+    }
+  }
+  if (short) why else paste0(intro, why)
+}
+```
+
+```{r}
+#| label: display-helper
+#| echo: false
+## Display only: copies the saved plots next to this page (TIFF converted to PNG) so they appear in the website.
+fig_dir <- file.path("figures_insitutype", study)
+png_of <- function(f, sub) {
+  if (is.na(f) || !file.exists(f)) return(NA_character_)
+  d <- file.path(fig_dir, sub); dir.create(d, recursive = TRUE, showWarnings = FALSE)
+  dest <- file.path(d, paste0(safe_name(paste0(basename(dirname(f)), "_", sub("\\.(tiff?|png)$", "", basename(f)))), ".png"))
+  if (file.exists(dest) && file.mtime(dest) >= file.mtime(f)) return(dest)
+  if (grepl("\\.png$", f)) {
+    file.copy(f, dest, overwrite = TRUE)
+  } else if (requireNamespace("magick", quietly = TRUE)) {
+    magick::image_write(magick::image_scale(magick::image_read(f), "2400x>"), dest, format = "png")
+  } else if (requireNamespace("tiff", quietly = TRUE) && requireNamespace("png", quietly = TRUE)) {
+    png::writePNG(tiff::readTIFF(f), dest)
+  } else stop("the plots saved as TIFF need the R package magick:  install.packages(\"magick\")")
+  dest
+}
+show_img <- function(files, sub) {
+  d <- vapply(files, png_of, "", sub = sub); d <- unname(d[!is.na(d)])
+  if (length(d)) knitr::include_graphics(d) else invisible(NULL)
+}
+md_img <- function(f, sub) { d <- png_of(f, sub); if (is.na(d)) "*(plot not found)*" else paste0("![](", d, ")") }
+## one tab per plot: items = named vector of files (tab label = name)
+tabs <- function(items, level, sub) {
+  cat("::: {.panel-tabset}\n\n")
+  for (nm in names(items)) cat(strrep("#", level), " ", nm, "\n\n", md_img(items[[nm]], sub), "\n\n", sep = "")
+  cat(":::\n\n")
+}
+```
+
+## The input: the QC-filtered cells
+
+**What was done.** The Python run cannot read a Seurat `.RDS` file, so it first starts a separate `Rscript` process. That process writes the raw RNA counts, the mean negative-probe count of each cell, the cell metadata and the 17 marker lists into plain files. The run then removes the control probes and any cell with no transcript at all, and checks that the counts are whole numbers (raw counts).
+
+<details>
+<summary>Python code: export of the Seurat object (an Rscript run started by Python)</summary>
+
+```python
+R_EXPORT = r'''
+args <- commandArgs(trailingOnly = TRUE)
+input <- args[1]; od <- args[2]; markers_file <- args[3]; rna <- args[4]; neg <- args[5]
+suppressPackageStartupMessages({ library(Matrix); library(SeuratObject) })
+message("reading ", input)
+obj <- readRDS(input)
+if (!inherits(obj, "Seurat")) stop("INPUT is a ", paste(class(obj), collapse = "/"), ", not a Seurat object")
+if (length(obj@images)) obj@images <- list()
+assays <- SeuratObject::Assays(obj)
+message("Assays: ", paste(assays, collapse = ", "))
+if (neg == "auto") {
+  neg <- grep("neg", assays, ignore.case = TRUE, value = TRUE)
+  if (length(neg) != 1) stop("set --neg-assay by hand; assays: ", paste(assays, collapse = ", "))
+}
+if (!rna %in% assays) stop("RNA assay '", rna, "' not in the object")
+nl <- tryCatch(length(SeuratObject::Layers(obj[[rna]], search = "counts")), error = function(e) 1L)
+if (nl > 1) obj <- SeuratObject::JoinLayers(obj, assay = rna)
+getc <- function(a) tryCatch(SeuratObject::LayerData(obj, assay = a, layer = "counts"),
+                             error = function(e) SeuratObject::GetAssayData(obj, assay = a, slot = "counts"))
+m <- as(as(getc(rna), "CsparseMatrix"), "dgCMatrix")
+negmean <- Matrix::colMeans(getc(neg))[colnames(m)]
+if (anyNA(negmean)) stop("negative-probe cells differ from RNA cells")
+writeBin(as.integer(m@i), file.path(od, "rna_i.bin"), size = 4)
+writeBin(as.integer(m@p), file.path(od, "rna_p.bin"), size = 4)
+writeBin(as.numeric(m@x), file.path(od, "rna_x.bin"), size = 8)
+writeLines(rownames(m), file.path(od, "genes.txt"))
+writeLines(colnames(m), file.path(od, "cells.txt"))
+writeLines(as.character(dim(m)), file.path(od, "dim.txt"))
+write.csv(data.frame(cell_id_export = colnames(m), negmean = as.numeric(negmean)), file.path(od, "negmean.csv"), row.names = FALSE)
+md <- obj[[]]
+md <- data.frame(cell_id_export = rownames(md), md, check.names = FALSE)
+write.csv(md, file.path(od, "metadata.csv"), row.names = FALSE)
+env <- new.env(); source(markers_file, local = env)
+if (!exists("canonical_markers", envir = env)) stop("canonical_markers not defined in ", markers_file)
+cm <- get("canonical_markers", envir = env)
+write.csv(data.frame(cell_type = rep(names(cm), lengths(cm)), gene = unlist(cm, use.names = FALSE)),
+          file.path(od, "canonical_markers.csv"), row.names = FALSE)
+writeLines(neg, file.path(od, "neg_assay.txt"))
+writeLines(c(input, as.character(file.info(input)$mtime)), file.path(od, "DONE"))
+message("export done")
+'''
+
+def export_rds(a, rds, od):
+    od = mkdir(od)
+    done = os.path.join(od, "DONE")
+    mtime_now = str(os.path.getmtime(rds))
+    stamp = os.path.join(od, "input_mtime.txt")
+    if os.path.exists(done) and os.path.exists(stamp) and open(stamp).read().strip() == mtime_now \
+            and open(done).read().splitlines()[0] == rds:
+        msg("using the existing export in", od)
+        return od
+    msg("exporting the Seurat object with Rscript (separate R process; RStudio is not used) ...")
+    rs = os.path.join(od, "export.R")
+    with open(rs, "w") as fh:
+        fh.write(R_EXPORT)
+    cmd = [find_rscript(a.rscript), rs, rds, od, a.markers, a.rna_assay, a.neg_assay]
+    r = subprocess.run(cmd)
+    if r.returncode != 0 or not os.path.exists(done):
+        sys.exit("Rscript export failed (see the R messages above)")
+    with open(stamp, "w") as fh:
+        fh.write(mtime_now)
+    return od
+```
+
+</details>
+
+<details>
+<summary>Python code: control probes and empty cells removed</summary>
+
+```python
+import re
+ctrl = np.array([bool(re.match(CTRL_REGEX, g)) for g in panel_all])
+counts = counts[:, ~ctrl]
+panel_genes = panel_all[~ctrl]
+negmean = neg.loc[cells].values.astype(float)
+tot = np.asarray(counts.sum(1)).ravel()
+keep = tot > 0
+counts, negmean, cells = counts[keep], negmean[keep], cells[keep]
+md = md.loc[cells]
+if not np.allclose(counts.data, np.round(counts.data)):
+    sys.exit("counts are not integers: give RAW counts")
+counts = counts.astype(np.float64).tocsr()
+counts.sort_indices()
+xy = md[[X_COL, Y_COL]].values.astype(float)
+section = md[SECTION_COL].astype(str).values
+condition = md["condition"].astype(str).values
+xy_orig = md[["x_orig", "y_orig"]].values.astype(float)
+conds = [lab for lab, _ in datasets]
+tot = np.asarray(counts.sum(1)).ravel()
+msg(f"{fmt_n(len(cells))} cells x {fmt_n(len(panel_genes))} genes | control probes removed: {ctrl.sum()} | "
+    f"0-count cells removed: {(~keep).sum()} | neg assay: {neg_assay}")
+msg("transcripts per cell:", pd.Series(tot).describe().round(1).to_dict())
+```
+
+</details>
+
+
+**Result.** The run recorded what it used in `parameters.csv`:
+
+```{r}
+#| label: input
+params[parameter %in% c("input_rds", "n_cells", "n_genes", "n_genes_clustering", "control_probes_removed", "neg_assay")]
+```
+
+**What this shows.** The run started from the QC-filtered object of the previous page and clustered `r fmt(as.integer(par_v("n_cells")))` cells. **All** `r fmt(as.integer(par_v("n_genes")))` panel genes were used, not a pre-selected subset. This lets genes that mark rare or unexpected cell states contribute evidence. Control probes (negative probes, system controls and false codes) measure background, not biology, so they were removed from the genes. The negative probes are still used, separately, to estimate the background (next step). The file `genes_used_for_clustering.csv` lists each gene with its mean count per cell and its level relative to background.
+
+## The background expected in each cell
+
+**Why.** InSituType's likelihood needs, for each cell, the number of counts per gene expected from background alone. The negative probes measure this background. However, a single cell has few negative-probe counts, so the estimate for a cell is borrowed from the relationship between background and cell size across many cells.
+
+**What was done.** Within each tissue section, the run fitted one line through the origin: the cell's mean negative-probe count against its mean count per gene. The expected background of a cell is then the section's slope × the cell's mean count per gene. Each section gets its own slope, because background can differ between sections.
+
+<details>
+<summary>Python code: background per section</summary>
+
+```python
+# background per section (neg = slope x mean counts per gene; slope fitted within each section)
+s_cell = tot / counts.shape[1]
+
+def fit_bg(i):
+    b = np.sum(negmean[i] * s_cell[i]) / np.sum(s_cell[i] ** 2)
+    return b if np.isfinite(b) and b > 0 else np.nan
+slope_all = fit_bg(np.arange(len(cells)))
+secs, sec_n = np.unique(section, return_counts=True)
+msg(f"{len(secs)} sections: " + ", ".join(f"{s} ({fmt_n(n)} cells)" for s, n in zip(secs, sec_n)))
+if a.expected_sections and len(secs) != a.expected_sections:
+    sys.exit(f"the object holds {len(secs)} sections, expected {a.expected_sections}. Fix section_id or use --expected-sections")
+slopes = pd.Series({s: fit_bg(np.where(section == s)[0]) for s in secs})
+if slopes.isna().any():
+    sys.exit("background could not be fitted in section(s): " + ", ".join(slopes.index[slopes.isna()]))
+bg_cell = slopes.loc[section].values * s_cell
+bg_cell[bg_cell <= 0] = min(1e-5, bg_cell[bg_cell > 0].min())
+bg_tab = pd.DataFrame(dict(section=secs, slope=slopes.values, slope_vs_one_shared_slope=np.round(slopes.values / slope_all, 2),
+                           cells=sec_n,
+                           mean_neg_per_probe=[negmean[section == s].mean() for s in secs],
+                           mean_bg_per_gene=[bg_cell[section == s].mean() for s in secs]))
+bg_tab.to_csv(os.path.join(a.output, "background_per_section.csv"), index=False)
+```
+
+</details>
+
+
+```{r}
+#| label: background
+if (file.exists(file.path(res_dir, "background_per_section.csv"))) fread(file.path(res_dir, "background_per_section.csv")) else cat("background_per_section.csv not found in", res_dir, "\n")
+```
+
+```{r}
+#| label: background-plot
+#| echo: false
+show_img(file.path(res_dir, "background_fit_per_section.png"), "input")
+```
+
+**How to read it.** Each panel is one tissue section, with one dot per cell (up to 5,000 cells shown). The red line is the section's own slope, which the run used. The dashed grey line is a single slope fitted to all sections together, shown only for comparison. `slope_vs_one_shared_slope` in the table gives how far each section's background differs from that single slope (1 = no difference).
+
+## Cohorts: groups of cells with similar stains and size
+
+**Why.** InSituType can use information other than expression to help decide a cell's type. It does this by giving each group of similar cells its own **prior probabilities** of belonging to each cluster. Cells with similar immunofluorescence stain intensities and similar areas are more likely to share a cell type. InSituType's `fastCohorting` groups them into "cohorts" for this purpose.
+
+**What was done.** The run took the mean stain intensities (`Mean.*` columns) and the cell area. It ranked each of these within each tissue section and converted the ranks to a normal scale, so that brightness differences between sections do not create cohorts. It then grouped the cells with a Gaussian mixture model. During clustering, each cohort learns how often its cells fall in each cluster. This only shifts the decision for cells whose expression is ambiguous between clusters; cells with clear expression are not affected.
+
+<details>
+<summary>Python code: cohorts</summary>
+
+```python
+def fast_cohorting(mat, gaussian_transform, seed):
+    from sklearn.mixture import GaussianMixture
+    m = np.asarray(mat, float).copy()
+    if gaussian_transform:
+        for j in range(m.shape[1]):
+            m[:, j] = norm.ppf(rankdata(m[:, j]) / (len(m) + 1))
+    n_coh = int(max(2, min(round(len(m) / 500), 25)))
+    rng = np.random.default_rng(seed)
+    sub = rng.choice(len(m), min(len(m), 20000), replace=False)
+    gm = GaussianMixture(n_components=n_coh, covariance_type="diag", random_state=seed, n_init=1, max_iter=200)
+    gm.fit(m[sub])
+    return np.array([f"c{v + 1}" for v in gm.predict(m)])
+
+# cohorts
+cohort, cohort_cols = None, []
+if USE_COHORTS and not a.no_cohorts:
+    cc = [c for c in md.columns if c.startswith("Mean.")]
+    area = [c for c in ("Area.um2", "Area") if c in md.columns]
+    cc += area[:1]
+    cc = [c for c in cc if pd.api.types.is_numeric_dtype(md[c]) and not md[c].isna().any() and md[c].std() > 0]
+    if cc:
+        cmat = md[cc].values.astype(float)
+        if COHORT_WITHIN_SECTION:
+            for s in secs:
+                i = np.where(section == s)[0]
+                for j in range(cmat.shape[1]):
+                    cmat[i, j] = norm.ppf(rankdata(cmat[i, j]) / (len(i) + 1))
+        cohort = fast_cohorting(cmat, gaussian_transform=not COHORT_WITHIN_SECTION, seed=SEED)
+        cohort_cols = cc
+        pd.DataFrame(dict(cell_id=cells, section=section, cohort=cohort)).to_csv(os.path.join(a.output, "cohorts.csv"), index=False)
+        msg(f"cohorts: {len(np.unique(cohort))} from {', '.join(cc)} (cohorts.csv)")
+    else:
+        msg("no usable immunofluorescence / area columns in the metadata - running WITHOUT cohorts")
+```
+
+</details>
+
+
+```{r}
+#| label: cohorts
+params[parameter %in% c("cohort_columns", "n_cohorts")]
+```
+
+## Choosing the number of clusters from the data
+
+**Why.** Unsupervised clustering needs a number of clusters, *n*. Too few clusters merge different cell types; too many split one cell type into clusters that differ only by noise. Rather than fixing *n* in advance, **a range of candidate numbers was given** (`r gsub(",", ", ", par_v("n_candidates"))`), each a possible number of cell populations, and the run chose among them from evidence in the data.
+
+**What was done.** The cells were split at random into **training** cells and **test** cells (20,000 and 10,000 by default). If there are fewer cells than 20,000 + 10,000, all cells are split 2:1 into training and test cells. Each candidate *n* was fitted twice on the training cells, with two different random seeds. The fitted clusters were then judged on the **test** cells, which they had never seen. Three checks were applied:
+
+| Check | What it measures | Pass if |
+|---|---|---|
+| **Held-out gain** (`z_vs_prev`) | How much better the test cells are explained than with the previous candidate *n* (log-likelihood per test cell, compared cell by cell as a paired z-statistic) | z ≥ 2 |
+| **Agreement between seeds** (`ARI_between_seeds`) | Whether the two seeds put the test cells into the same groups (adjusted Rand index; 1 = identical) | ARI ≥ 0.6 |
+| **Distinct genes** (`min_distinct_genes`) | For the weakest cluster, the number of genes expressed at least 2 × higher than in every other cluster (and ≥ 0.05) | every cluster has ≥ 3 |
+
+The run works up through the candidates and keeps the **largest *n* that meets all three checks**. A larger *n* is accepted only if it explains new cells better, gives the same clusters with a different seed, and gives every cluster genes of its own. If even the smallest candidate falls short of a check, the smallest candidate is kept, because it is the most conservative grouping.
+
+<details>
+<summary>Python code: choosing the number of clusters</summary>
+
+```python
+if a.n_override is None:
+    if a.train_cells + a.test_cells > len(cells):
+        # fewer cells than train + test: keep the 2:1 train:test ratio and use all cells
+        a.test_cells = len(cells) // 3
+        a.train_cells = len(cells) - a.test_cells
+        msg(f"only {fmt_n(len(cells))} cells: using {fmt_n(a.train_cells)} train + {fmt_n(a.test_cells)} test cells")
+    rng = np.random.default_rng(SEED)
+    perm = rng.permutation(len(cells))
+    test_i = perm[:a.test_cells]
+    train_i = perm[a.test_cells:a.test_cells + a.train_cells]
+    pd.DataFrame(dict(cell_id=np.concatenate([cells[train_i], cells[test_i]]),
+                      set=["train"] * len(train_i) + ["test"] * len(test_i),
+                      section=np.concatenate([section[train_i], section[test_i]]))) \
+        .to_csv(os.path.join(ev_dir, "train_test_cells.csv"), index=False)
+    X_test, bg_test = counts[test_i], bg_cell[test_i]
+    fit_key = key_hash(dict(train=cells[train_i].tolist(), test=cells[test_i].tolist(), genes=list(genes_cluster),
+                            bg=np.round(slopes.values, 8).tolist(),
+                            cohort=None if cohort is None else cohort[train_i].tolist(), ist=IST))
+    fits = {}
+    for n in n_candidates:
+        for sd_ in EVID_SEEDS:
+            f = os.path.join(ev_dir, "fits", f"fit_n{n:02d}_seed{sd_}.pkl")
+            fx = load_pkl(f)
+            if fx is None or fx.get("key") != fit_key:
+                msg(f"evidence fit: n = {n}, seed {sd_}  ({fmt_n(len(train_i))} train cells)")
+                r = insitutype_unsup(counts[train_i], bg_cell[train_i], n,
+                                     None if cohort is None else cohort[train_i], seed=sd_, n_jobs=nj)
+                P = r["profiles"]
+                props = np.array([np.sum(r["clust"] == k) for k in r["lv"]], float)
+                props = np.maximum(props, 1) / np.maximum(props, 1).sum()
+                ll = nb_loglik(X_test, P, bg_test, IST["size"], nj)
+                lp = ll + np.log(props)
+                fx = dict(key=fit_key, n=n, seed=sd_, profiles=P, props=props,
+                          test_mix_ll=logsumexp(lp, axis=1), test_clust=np.array(r["lv"])[lp.argmax(1)],
+                          n_nonempty=len(r["lv"]))
+                save_pkl(fx, f)
+            fits[(n, sd_)] = fx
+    rows, mlls = [], []
+    sec_t = section[test_i]
+    for n in n_candidates:
+        fs = [fits[(n, s)] for s in EVID_SEEDS]
+        mll = np.mean([z["test_mix_ll"] for z in fs], axis=0)
+        best = fs[int(np.argmax([z["test_mix_ll"].mean() for z in fs]))]
+        nd = n_distinct_genes(best["profiles"])
+        tc = best["test_clust"]
+        dom = pd.crosstab(tc, sec_t)
+        dom = (dom.max(axis=1) / dom.sum(axis=1)).values
+        vc = pd.Series(tc).value_counts()
+        domc = pd.crosstab(tc, condition[test_i])
+        domc = (domc.max(axis=1) / domc.sum(axis=1)).values
+        rows.append(dict(n=n, heldout_ll_per_cell=mll.mean(),
+                         ARI_between_seeds=ari(fs[0]["test_clust"], fs[1]["test_clust"]) if len(fs) > 1 else np.nan,
+                         min_distinct_genes=int(nd.min()), n_clusters_lt_min_distinct=int(np.sum(nd < EVID_MIN_DISTINCT)),
+                         clusters_used_test=len(vc), smallest_cluster_pct_test=round(100 * vc.min() / len(tc), 2),
+                         n_clusters_gt80pct_one_section=int(np.sum(dom > 0.8)),
+                         n_clusters_gt90pct_one_condition=int(np.sum(domc > 0.9)) if multi else 0))
+        mlls.append(mll)
+    ev = pd.DataFrame(rows)
+    ev["gain_vs_prev"] = np.concatenate([[np.nan], np.diff(ev.heldout_ll_per_cell.values)])
+    z = [np.nan]
+    for i in range(1, len(ev)):
+        d = mlls[i] - mlls[i - 1]
+        z.append(d.mean() / (d.std(ddof=1) / np.sqrt(len(d))))
+    ev["z_vs_prev"] = z
+    ev["pass_gain"] = ev.z_vs_prev.isna() | (ev.z_vs_prev >= EVID_MIN_Z)
+    ev["pass_ARI"] = ev.ARI_between_seeds.isna() | (ev.ARI_between_seeds >= EVID_MIN_ARI)
+    ev["pass_distinct"] = ev.n_clusters_lt_min_distinct == 0
+    ev["pass_all"] = ev.pass_gain & ev.pass_ARI & ev.pass_distinct
+    fails = np.where(~ev.pass_all.values)[0]
+    first_fail = fails[0] if len(fails) else None
+    n_chosen = int(ev.n.max() if first_fail is None else ev.n.iloc[0] if first_fail == 0 else ev.n.iloc[first_fail - 1])
+```
+
+</details>
+
+
+```{r}
+#| label: evidence
+if (!is.null(ev)) ev[, .(n, heldout_ll_per_cell = round(heldout_ll_per_cell, 2), z_vs_prev = round(z_vs_prev, 2),
+       ARI_between_seeds = round(ARI_between_seeds, 2), min_distinct_genes, smallest_cluster_pct_test,
+       n_clusters_gt80pct_one_section, pass_all)]
+```
+
+```{r}
+#| label: evidence-report
+#| echo: false
+#| results: asis
+cat("**Why ", n_used, " clusters.** ", n_story(), "\n\n", sep = "")
+```
+
+```{r}
+#| label: evidence-plot
+#| echo: false
+show_img(file.path(ev_dir, "evidence_plot.png"), "evidence")
+```
+
+**How to read it.** The four panels show, for each candidate *n*, the held-out log-likelihood, the gain z, the agreement between seeds, and the fewest distinct genes in any cluster. Dashed grey lines are the thresholds; the red line marks the chosen *n*. `n_clusters_gt80pct_one_section` counts clusters whose test cells come over 80% from one section. Such clusters can be real (a cell type present in only one piece of tissue), but they should be checked on the tissue maps below.
+
+## Clustering all cells into `r n_used` clusters
+
+**What was done.** With *n* = `r n_used`, the unsupervised algorithm was run on all cells:
+
+1. **Random starts.** 10 times, a random subsample of 10,000 cells was given random cluster labels. Each start was then improved for up to 15 rounds. In each round, every cell's log-likelihood under each cluster profile was computed and combined with its cohort prior, the cell moved to its most likely cluster, and each cluster profile was re-estimated as the mean background-subtracted expression of its cells. The start that best explained 10,000 separate "benchmark" cells was kept.
+2. **Refinement.** The best start was refined on 20,000 cells (up to 40 rounds) and then on up to 100,000 cells (5 rounds). Refinement stops early once fewer than 0.1% of cells change cluster.
+3. **All cells.** Every cell was assigned to the cluster under which it is most likely. Its posterior probability (how sure the assignment is) was kept.
+
+These are InSituType's default settings, as set in the script.
+
+<details>
+<summary>Python code: the unsupervised InSituType algorithm (likelihood, EM rounds, starts and refinement)</summary>
+
+```python
+def _ll_chunk(Xc, P, Psum, bg, r, logr):
+    """NB log-likelihood of each cell (rows of Xc) under each profile (columns of P);
+    mean = s * profile + bg, s = rowSums(pmax(x - bg, 0)) / sum(profile) (as InSituType::lldist)."""
+    n_c, G = Xc.shape
+    K = P.shape[1]
+    nnz = np.diff(Xc.indptr)
+    rows = np.repeat(np.arange(n_c), nnz)
+    cols, d = Xc.indices, Xc.data
+    tot = np.bincount(rows, d, minlength=n_c)
+    num = tot - nnz * bg
+    S = num[:, None] / Psum[None, :]
+    S = np.where(S > 0, S, tot[:, None] / Psum[None, :])
+    const = np.bincount(rows, gammaln(d + r) - gammaln(r) - gammaln(d + 1), minlength=n_c) + G * r * logr
+    out = np.empty((n_c, K))
+    for k in range(K):
+        mu = S[:, k:k + 1] * P[None, :, k] + bg[:, None]
+        mu += r
+        np.log(mu, out=mu)
+        dense = -r * mu.sum(1)
+        mu_nz = S[rows, k] * P[cols, k] + bg[rows]
+        spt = np.bincount(rows, d * (np.log(mu_nz) - np.log(r + mu_nz)), minlength=n_c)
+        out[:, k] = const + dense + spt
+    return out
+
+
+def nb_loglik(X, P, bg, size=10, n_jobs=None, chunk=1000):
+    """X: cells x genes CSR (float), P: genes x K, bg: per-cell background. Returns cells x K."""
+    P = np.maximum(np.asarray(P, float), 0)
+    Psum = np.maximum(P.sum(0), 1e-12)
+    r = float(size)
+    logr = np.log(r)
+    n = X.shape[0]
+    starts = list(range(0, n, chunk))
+    n_jobs = n_jobs or max(1, (os.cpu_count() or 2) - 1)
+
+    def run(s0):
+        e = min(s0 + chunk, n)
+        return _ll_chunk(X[s0:e], P, Psum, bg[s0:e], r, logr)
+    if n_jobs == 1 or len(starts) == 1:
+        parts = [run(s) for s in starts]
+    else:
+        with ThreadPoolExecutor(n_jobs) as ex:
+            parts = list(ex.map(run, starts))
+    return np.vstack(parts)
+
+
+def estimate_profiles(X, clust, K, bg, prev=None):
+    """mean background-subtracted expression of each cluster, on the scale of an average cell."""
+    tot = np.asarray(X.sum(1)).ravel()
+    s = tot / tot.mean()
+    s = np.where(s > 0, s, 1.0)
+    Xs = sp.diags(1.0 / s) @ X
+    ind = sp.csr_matrix((np.ones(len(clust)), (clust, np.arange(len(clust)))), shape=(K, len(clust)))
+    sums = np.asarray((ind @ Xs).todense())                                  # K x G
+    nk = np.bincount(clust, minlength=K).astype(float)
+    bgs = np.bincount(clust, bg / s, minlength=K)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        prof = np.maximum((sums - bgs[:, None]) / nk[:, None], 0).T          # G x K
+    empty = nk == 0
+    if empty.any():
+        if prev is not None:
+            prof[:, empty] = prev[:, empty]
+        else:
+            prof[:, empty] = prof[:, ~empty].mean(1, keepdims=True)
+    return prof
+
+
+def cohort_log_prior(probs, coh, n_coh):
+    K = probs.shape[1]
+    pr = np.zeros((n_coh, K))
+    np.add.at(pr, coh, probs)
+    pr = pr / np.maximum(pr.sum(1, keepdims=True), 1e-12)
+    return np.log(np.maximum(pr, 1e-5))
+
+
+def posterior(ll, logprior_rows):
+    lp = ll + logprior_rows
+    lp -= lp.max(1, keepdims=True)
+    p = np.exp(lp)
+    return p / p.sum(1, keepdims=True)
+
+
+def nbclust(X, P, bg, coh, n_coh, max_iters, size, n_jobs, logprior=None, log=None):
+    K = P.shape[1]
+    if logprior is None:
+        logprior = np.full((n_coh, K), -np.log(K))
+    clust = None
+    for it in range(max_iters):
+        ll = nb_loglik(X, P, bg, size, n_jobs)
+        probs = posterior(ll, logprior[coh])
+        new = probs.argmax(1)
+        changed = 1.0 if clust is None else float(np.mean(new != clust))
+        clust = new
+        P = estimate_profiles(X, clust, K, bg, prev=P)
+        logprior = cohort_log_prior(probs, coh, n_coh)
+        if log:
+            log(f"    iter {it + 1}: {100 * changed:.2f}% cells changed cluster")
+        if it > 0 and changed < IST["pct_change_stop"]:
+            break
+    return P, clust, logprior
+
+
+def insitutype_unsup(X, bg, n_clusts, cohort=None, seed=1, n_jobs=None, verbose=True):
+    """Unsupervised InSituType-style clustering. Returns dict(clust letters, prob, logliks, profiles, lv)."""
+    rng = np.random.default_rng(seed)
+    n = X.shape[0]
+    if cohort is None:
+        coh = np.zeros(n, int)
+        n_coh = 1
+    else:
+        _, coh = np.unique(np.asarray(cohort), return_inverse=True)
+        n_coh = coh.max() + 1
+    size = IST["size"]
+    log = (lambda s: msg(s)) if verbose else None
+    K = n_clusts
+    # phase 1: random starts on subsamples, best start by log-likelihood of benchmark cells
+    bench = rng.choice(n, min(IST["n_benchmark"], n), replace=False)
+    best, best_score = None, -np.inf
+    for st in range(IST["n_starts"]):
+        sub = np.sort(rng.choice(n, min(IST["n_phase1"], n), replace=False))
+        init = rng.integers(0, K, len(sub))
+        P0 = estimate_profiles(X[sub], init, K, bg[sub])
+        P, _, lpri = nbclust(X[sub], P0, bg[sub], coh[sub], n_coh, IST["iters_phase1"], size, n_jobs)
+        llb = nb_loglik(X[bench], P, bg[bench], size, n_jobs)
+        score = float(logsumexp(llb + lpri[coh[bench]], axis=1).sum())
+        if verbose:
+            msg(f"  start {st + 1}/{IST['n_starts']}: benchmark log-lik {score:,.0f}")
+        if score > best_score:
+            best, best_score = (P, lpri), score
+    P, lpri = best
+    # phase 2 and 3: refine on larger subsamples
+    sub = np.sort(rng.choice(n, min(IST["n_phase2"], n), replace=False))
+    if verbose:
+        msg(f"  phase 2 on {fmt_n(len(sub))} cells")
+    P, _, lpri = nbclust(X[sub], P, bg[sub], coh[sub], n_coh, IST["iters_phase2"], size, n_jobs, lpri, log)
+    if n > IST["n_phase2"]:
+        sub = np.sort(rng.choice(n, min(IST["n_phase3"], n), replace=False))
+        if verbose:
+            msg(f"  phase 3 on {fmt_n(len(sub))} cells")
+        P, _, lpri = nbclust(X[sub], P, bg[sub], coh[sub], n_coh, IST["iters_phase3"], size, n_jobs, lpri, log)
+    # classify all cells
+    if verbose:
+        msg(f"  classifying all {fmt_n(n)} cells")
+    ll = nb_loglik(X, P, bg, size, n_jobs)
+    probs = posterior(ll, lpri[coh])
+    cl = probs.argmax(1)
+    used = np.unique(cl)
+    letters = np.array(cluster_letters(K))
+    profiles = estimate_profiles(X, cl, K, bg, prev=P)
+    return dict(clust=letters[cl], prob=probs.max(1), probs=probs[:, used], logliks=ll[:, used],
+                profiles=profiles[:, used], lv=list(letters[used]), profiles_used_for_ll=P[:, used])
+```
+
+</details>
+
+
+```{r}
+#| label: cluster-key
+key <- fread(file.path(n_dir, "cluster_key_and_counts.csv"))
+key[, intersect(c("cluster", "n_cells", "pct_cells", "mean_posterior", "median_transcripts", "top_section",
+                  "pct_from_top_section", "n_sections_with_5pct"), names(key)), with = FALSE]
+```
+
+**How to read it.** Clusters are named with letters (a, b, c, ...); the letters have no biological meaning. `mean_posterior` is the average certainty of the cells' assignments (1 = certain). `median_transcripts` shows whether a cluster is made of cells with few or many transcripts: a cluster defined mainly by low counts is a warning sign. `top_section` and `pct_from_top_section` show whether a cluster comes mostly from one section. `n_sections_with_5pct` counts the sections that each hold at least 5% of the cluster's cells.
+
+## Where the clusters are: three views of the same clustering
+
+Each view below shows the **same** cluster labels. They differ only in how the cells are placed. Each view has two tabs: all clusters in one plot, and one small panel per cluster.
+
+| View | How cells are placed | What it tells you |
+|---|---|---|
+| **Flightpath** | InSituType's own plot. Clusters are placed by how similar their profiles are, and each cell sits between the clusters in proportion to its probabilities. Uncertain cells get more random spread. | Confident cells sit on their cluster; uncertain cells lie between the clusters they could belong to |
+| **UMAP of InSituType log-likelihoods** | UMAP (30 neighbours) of each cell's log-likelihood under every cluster | How separate the clusters are from the model's own point of view |
+| **Tissue (x–y)** | Each cell at its position on the slide | Where each cluster lies in the tissue (for example, smooth muscle cells should fill the media) |
+
+<details>
+<summary>Python code: flightpath</summary>
+
+```python
+def flightpath_layout(probs, profiles, seed):
+    """InSituType-style flightpath: clusters placed by similarity of their profiles, each cell at the
+    probability-weighted mean of the cluster positions (+ jitter that grows with uncertainty)."""
+    from sklearn.manifold import MDS
+    K = probs.shape[1]
+    lp = np.log1p(np.maximum(profiles, 0))
+    cc = np.corrcoef(lp.T) if K > 1 else np.ones((1, 1))
+    dist = np.clip(1 - cc, 0, None)
+    np.fill_diagonal(dist, 0)
+    clustpos = MDS(n_components=2, dissimilarity="precomputed", random_state=seed, n_init=4).fit_transform(dist) \
+        if K > 2 else np.array([[0, 0], [1, 0]])[:K]
+    clustpos = clustpos / (np.std(clustpos) + 1e-9)
+    rng = np.random.default_rng(seed)
+    conf = probs.max(1)
+    cellpos = probs @ clustpos + rng.normal(0, 1, (len(probs), 2)) * (0.05 + 0.25 * (1 - conf))[:, None]
+    return cellpos, clustpos, conf
+```
+
+</details>
+
+
+In the "All clusters" maps of the log-likelihood UMAP and of the tissue, the cluster names are given in the legend only, so the cells themselves are not covered by labels. These two maps are redrawn by the R code below from the coordinates the run saved; the flightpath and the one-panel-per-cluster maps are the run's own plots.
+
+```{r}
+#| label: maps-all-clusters
+#| code-fold: true
+#| code-summary: "R code: the 'All clusters' maps of the log-likelihood UMAP and of the tissue, with the cluster names in the legend only"
+#| message: false
+pal28 <- c("#E6194B", "#3CB44B", "#4363D8", "#F58231", "#911EB4", "#42D4F4", "#F032E6",
+           "#9A6324", "#469990", "#BFEF45", "#800000", "#FFE119", "#000075", "#808000",
+           "#FF8FB1", "#A9A9A9", "#005300", "#009FFF", "#C77CFF", "#FF6F61", "#00FFBE",
+           "#D4A017", "#7F7FFF", "#8B008B", "#2F4F4F", "#E9967A", "#556B2F", "#FF1493")   # the run's palette
+lv   <- key$cluster                                                   # clusters in the run's order
+cols <- setNames(if (length(lv) <= 28) pal28[seq_along(lv)] else grDevices::colorRampPalette(pal28)(length(lv)), lv)
+cc   <- fread(file.path(n_dir, "cells_cluster.csv"), select = c("cell_id", "x_plot", "y_plot", "cluster"))
+## one map, every cell coloured by its cluster; names and cell numbers only in the legend
+## (the R script redraws it on every run; the page reuses it if it is already newer than the table it is drawn from)
+map_all_clusters <- function(d, title, file, src, equal = TRUE) {
+  if (file.exists(file) && file.mtime(file) >= max(file.mtime(src))) {
+    message(basename(file), ": already made from the same results - not redrawn"); return(invisible(file))
+  }
+  pt <- if (nrow(d) > 2e5) 0.3 else if (nrow(d) > 5e4) 0.6 else 1.5     # dot size for the number of cells
+  set.seed(42); d <- d[sample(.N)]                                    # random drawing order: no cluster hides another
+  n_k  <- d[, .N, by = cluster]
+  labs <- setNames(sprintf("%s  (n = %s)", n_k$cluster, fmt(n_k$N)), n_k$cluster)[lv]
+  p <- ggplot(d, aes(x, y, colour = factor(cluster, levels = lv))) +
+    geom_point(size = pt, alpha = 0.7, stroke = 0, shape = 16) +
+    scale_colour_manual(values = cols, labels = labs, name = "Cluster", drop = FALSE) +
+    guides(colour = guide_legend(override.aes = list(size = 4, alpha = 1))) +
+    labs(title = title, x = NULL, y = NULL) + theme_void(base_size = 13) +
+    theme(plot.title = element_text(face = "bold"), legend.title = element_text(face = "bold"),
+          legend.text = element_text(face = "bold"))
+  if (equal) p <- p + coord_equal()
+  ggsave(file, p, width = 13, height = 10, dpi = dpi, bg = "white")
+  invisible(file)
+}
+f_tissue <- map_all_clusters(cc[, .(x = x_plot, y = y_plot, cluster)],
+                             paste0(study, ": tissue (x-y), all ", length(lv), " clusters"),
+                             file.path(r_out, "04_all_clusters_tissue_xy.png"), file.path(n_dir, "cells_cluster.csv"))
+ll_file <- list.files(n_dir, "^UMAP_InSituType_logliks_coords.*\\.csv$", full.names = TRUE)[1]
+f_llumap <- if (!is.na(ll_file)) {
+  ul <- merge(fread(ll_file), cc[, .(cell_id, cluster)], by = "cell_id")
+  map_all_clusters(ul[, .(x = UMAP_1, y = UMAP_2, cluster)],
+                   paste0(study, ": UMAP of InSituType log-likelihoods, all ", length(lv), " clusters"),
+                   file.path(r_out, "05_all_clusters_UMAP_InSituType_logliks.png"), ll_file, equal = FALSE)
+} else NA_character_
+```
+
+```{r}
+#| label: views
+#| echo: false
+#| results: asis
+loc <- file.path(n_dir, "08_cluster_location")
+views <- c("Flightpath" = "Flightpath", "UMAP of InSituType log-likelihoods" = "UMAP_InSituType_logliks",
+           "Tissue (x-y)" = "Tissue_xy")
+all_maps <- c("Flightpath" = file.path(loc, "Flightpath", "A_all_clusters_Flightpath.tiff"),
+              "UMAP of InSituType log-likelihoods" = f_llumap, "Tissue (x-y)" = f_tissue)
+cat("::: {.panel-tabset}\n\n")
+for (v in names(views)) {
+  cat("### ", v, "\n\n", sep = "")
+  tabs(c("All clusters" = all_maps[[v]],
+         "One panel per cluster" = file.path(loc, views[[v]], paste0("B_grid_", views[[v]], ".tiff"))), 4, "views")
+}
+cat(":::\n\n")
+```
+
+**Each tissue section on its own.** The whole-slide map makes the sections small. The tabs below show each section enlarged, coloured by cluster.
+
+```{r}
+#| label: sections
+#| echo: false
+#| results: asis
+sec_png <- sort(list.files(file.path(n_dir, "02_xy", "per_section"), pattern = "\\.png$", full.names = TRUE))
+if (length(sec_png)) tabs(setNames(sec_png, sub("\\.png$", "", basename(sec_png))), 4, "sections") else cat("*(no per-section maps found)*\n\n")
+```
+
+The run also saved the same maps in other layouts. These are not shown again here: `01_flightpath/`, `02_xy/xy_all_clusters.png`, the per-cluster maps in `02_xy/per_cluster/`, and the "where is cluster *k*" maps in `08_cluster_location/<view>/per_cluster/`. `08_cluster_location/cells_per_cluster_per_section.csv` gives the number of cells of each cluster in each section.
+
+## What distinguishes the clusters: cluster profiles
+
+**What it is.** Each cluster's **profile** is the mean background-subtracted expression of every gene in its cells. This is what the likelihood model compares each cell with. In the heatmap, each gene is scaled to its highest value across clusters, and only genes whose highest value is above 0.2 are shown. Dark blue means the cluster expresses the gene at or near its highest level.
+
+```{r}
+#| label: profiles
+#| echo: false
+show_img(file.path(n_dir, "04_profiles_heatmaps", "cluster_profiles_heatmap.png"), "profiles")
+```
+
+**How to read it.** Blocks of dark genes that belong to one or a few clusters are what separates those clusters. Genes dark in every cluster carry little information for clustering. The full table is `04_profiles_heatmaps/cluster_profiles.csv`, and a version with gene names is `cluster_profiles_heatmap_gene_names.pdf`.
+
+## Marker genes of each cluster (FindAllMarkers)
+
+**Why.** To name a cluster, you need the genes that are **higher in it than in the other clusters**. The run finds them with the same test as Seurat's `FindAllMarkers`.
+
+**What was done.**
+
+1. **Each cluster against all other cells** (Wilcoxon rank-sum test on log-normalised expression):
+   - only genes **higher** in the cluster are kept (`only.pos`);
+   - a gene must have **log2 fold change ≥ 0.25**;
+   - it must be detected in **≥ 5% of cells** of the cluster or of the other cells (`min.pct = 0.05`);
+   - p-values are corrected by multiplying by the number of panel genes (Bonferroni; `p_val_adj`).
+2. **Significant markers.** These are the genes with `p_val_adj < 0.05` and `avg_log2FC ≥ 0.25`.
+3. **Each significant marker against each other cluster, one at a time** (up to 2,000 cells per cluster). A gene that beats every other cluster (`p_val_adj < 0.05`, log2 fold change ≥ 0.25), and is detected in at least twice as many cells of its cluster as of any other cluster, is called **unique** to that cluster.
+
+<details>
+<summary>Python code: FindAllMarkers, significant markers, unique genes</summary>
+
+```python
+def wilcox_one_vs_rest(D_csc, codes, K):
+    """For every gene (column of D_csc, log-normalised, cells x genes) and every cluster k:
+    two-sided Wilcoxon p-value of cluster k vs all other cells. Returns K x G array."""
+    n, G = D_csc.shape
+    n1 = np.bincount(codes, minlength=K).astype(float)
+    n2 = n - n1
+    pv = np.ones((K, G))
+    for g in range(G):
+        a, b = D_csc.indptr[g], D_csc.indptr[g + 1]
+        idx, val = D_csc.indices[a:b], D_csc.data[a:b]
+        nnz = b - a
+        n0 = n - nnz
+        if nnz == 0:
+            continue
+        rk = rankdata(val) + n0
+        nz_k = np.bincount(codes[idx], minlength=K)
+        R1 = (n1 - nz_k) * (n0 + 1) / 2.0 + np.bincount(codes[idx], rk, minlength=K)
+        _, tc = np.unique(val, return_counts=True)
+        T = float(np.sum(tc.astype(float) ** 3 - tc)) + (float(n0) ** 3 - n0)
+        U = R1 - n1 * (n1 + 1) / 2.0
+        mu = n1 * n2 / 2.0
+        sig = np.sqrt(n1 * n2 / 12.0 * ((n + 1) - T / (n * (n - 1))))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            z = (U - mu - 0.5 * np.sign(U - mu)) / sig
+        p = 2 * norm.sf(np.abs(z))
+        pv[:, g] = np.where(np.isfinite(p), p, 1.0)
+    return pv
+
+
+def find_all_markers(D, codes, lv, genes, logfc_thr, min_pct, n_features_total):
+    """FindAllMarkers(only.pos = TRUE, test.use = 'wilcox') equivalent."""
+    K = len(lv)
+    n = D.shape[0]
+    ind = sp.csr_matrix((np.ones(n), (codes, np.arange(n))), shape=(K, n))
+    E = D.copy()
+    E.data = np.expm1(E.data)
+    sumE = np.asarray((ind @ E).todense())
+    B = D.copy()
+    B.data = np.ones_like(B.data)
+    nzc = np.asarray((ind @ B).todense())
+    n1 = np.bincount(codes, minlength=K).astype(float)
+    totE, totN = sumE.sum(0), nzc.sum(0)
+    msg("  Wilcoxon tests (each cluster vs all other cells) ...")
+    pv = wilcox_one_vs_rest(D.tocsc(), codes, K)
+    rows = []
+    for k in range(K):
+        n2 = n - n1[k]
+        fc = seurat_logfc(sumE[k], n1[k], totE - sumE[k], n2)
+        p1 = np.round(nzc[k] / n1[k], 3)
+        p2 = np.round((totN - nzc[k]) / n2, 3)
+        keep = (np.maximum(p1, p2) >= min_pct) & (fc >= logfc_thr)
+        df = pd.DataFrame(dict(p_val=pv[k, keep], avg_log2FC=fc[keep], **{"pct.1": p1[keep], "pct.2": p2[keep]}))
+        df["p_val_adj"] = np.minimum(1.0, df.p_val * n_features_total)
+        df["cluster"] = lv[k]
+        df["gene"] = genes[keep]
+        rows.append(df.sort_values(["p_val", "avg_log2FC"], ascending=[True, False]))
+    return pd.concat(rows, ignore_index=True)
+
+# --- in main(): significant markers
+mk = mk.copy()
+mk["pct_ratio"] = np.round(mk["pct.1"] / np.maximum(mk["pct.2"], 1e-3), 2)
+sig = mk[(mk.p_val_adj < PADJ_MAX) & (mk.avg_log2FC >= FAM_LOGFC)].copy()
+sig = sig.sort_values(["cluster", "avg_log2FC"], ascending=[True, False])
+sig["rank_logFC"] = sig.groupby("cluster").cumcount() + 1
+mk.to_csv(os.path.join(fam_dir, "FindAllMarkers_all_results.csv"), index=False)
+sig.to_csv(os.path.join(fam_dir, "FindAllMarkers_significant.csv"), index=False)
+
+# --- in main(): unique / shared genes
+nb = spec.n_clusters_beaten
+spec["class"] = np.where((nb == K - 1) & (spec.pct_in_cluster >= FAM_MIN_PCT) &
+                         (spec.pct_in_cluster >= UNIQUE_MIN_RATIO * spec.max_pct_other), "unique",
+                         np.where(nb == K - 2, "shared_with_one_cluster",
+                                  np.where(nb == K - 1, "up_vs_every_cluster_but_low_ratio", "shared")))
+```
+
+</details>
+
+
+### What `FindAllMarkers_significant.csv` contains
+
+This file is the main input for naming the clusters. Its **unique** subset (`unique_genes_per_cluster.csv`) gives the genes that are specific to one cluster. These are used during cell typing to decide which cell type, or which state of a cell type, each cluster is.
+
+| Column | Meaning |
+|---|---|
+| `cluster` | The cluster the gene is a marker of |
+| `gene` | The gene |
+| `avg_log2FC` | log2 of how much higher the gene's average expression is in the cluster than in all other cells (computed as in Seurat; 1 = twice as high) |
+| `pct.1` | Fraction of the cluster's cells in which the gene is detected |
+| `pct.2` | Fraction of all other cells in which the gene is detected |
+| `pct_ratio` | `pct.1` / `pct.2`: how much more often the gene is detected in the cluster |
+| `p_val` | Wilcoxon p-value (cluster against all other cells) |
+| `p_val_adj` | `p_val` × number of panel genes (Bonferroni), capped at 1 |
+| `rank_logFC` | Rank of the gene within its cluster by `avg_log2FC` (1 = largest) |
+
+**Other marker files in `05_findallmarkers/`.**
+
+| File | Content |
+|---|---|
+| `FindAllMarkers_all_results.csv` | Every gene that passed the fold-change and detection filters, before the significance cut |
+| `pairwise_cluster_vs_cluster_long.csv` | Each significant marker of a cluster, tested against each other cluster in turn |
+| `markers_with_specificity_all_significant.csv` | For each significant marker: how many clusters it beats (`n_clusters_beaten`), its smallest fold change against any cluster, the largest detection in another cluster and which cluster that is, a score, and a class (`unique`, `shared_with_one_cluster`, `shared`, ...) |
+| `unique_genes_per_cluster.csv` / `.xlsx` | The `unique` markers, ranked within each cluster by score (score = smallest log2 fold change against any cluster × (detection in the cluster − highest detection elsewhere)) |
+| `genes_shared_with_one_other_cluster.csv` | Markers that beat every cluster but one; `not_beaten` names that cluster. Often these mark two states of one cell type |
+| `genes_high_in_every_cluster_background_or_housekeeping.csv` | Genes detected in ≥ 25% of the cells of every cluster: background or housekeeping genes, never unique |
+| `pct_expressing_gene_x_cluster.csv`, `mean_logexpr_gene_x_cluster.csv` | Detection and mean expression of every gene in every cluster (no test) |
+
+**Result: number of marker genes per cluster.**
+
+```{r}
+#| label: marker-counts
+fread(file.path(n_dir, "05_findallmarkers", "n_genes_per_cluster.csv"))
+```
+
+**Top 5 unique genes of each cluster** (from `unique_genes_per_cluster.csv`, ranked by score):
+
+```{r}
+#| label: top-unique
+uq <- fread(file.path(n_dir, "05_findallmarkers", "unique_genes_per_cluster.csv"))
+top_unique <- if (nrow(uq)) uq[rank_unique <= 5, .(top_5_unique_genes = paste(gene, collapse = ", ")), by = cluster] else data.table()
+fwrite(top_unique, file.path(r_out, "top_5_unique_genes_per_cluster.csv"))
+top_unique
+```
+
+**How to read it.** A cluster with many unique genes has its own expression programme, which suggests a distinct cell type. A cluster with no unique genes, but genes shared with one other cluster, is probably a second state of the same cell type, or a mixture of cells. Its name should then be decided together with that other cluster.
+
+## The 17 cell types and their marker genes
+
+To name the clusters, each one is compared with marker gene lists of 17 cell types expected in the aortic wall and its surroundings.
+
+### Where the marker lists come from: five reference datasets
+
+The marker lists were compiled from five published single-cell or single-nucleus datasets of human aorta. In each dataset, a cell type's markers are the genes that set it apart from the other cell types of that dataset.
+
+| # | Dataset | Publication | Tissue and method | Data and link |
+|---|---|---|---|---|
+| 1 | Tabula Sapiens: Vasculature, **abdominal aorta** cells | The Tabula Sapiens Consortium (2022), *The Tabula Sapiens: A multiple-organ, single-cell transcriptomic atlas of humans*, **Science** 376: eabl4896. [doi:10.1126/science.abl4896](https://doi.org/10.1126/science.abl4896) | Abdominal aorta, scRNA-seq | CZ CELLxGENE [Tabula Sapiens collection](https://cellxgene.cziscience.com/collections/e5f58829-1a66-40b5-a624-9046778e74f5); dataset "Tabula Sapiens - Vasculature" (`a2d4d33e-4c62-4361-b80a-9be53d2e50e8`) |
+| 2 | Human arterial atlas, **abdominal aorta** cells | Zhao Q, Pedroza A, Sharma D, *et al.* (2025), *A cell and transcriptome atlas of human arterial vasculature*, **Cell Genomics** ([article](https://www.cell.com/cell-genomics/fulltext/S2666-979X(25)00290-3); preprint [doi:10.1101/2024.09.10.612293](https://doi.org/10.1101/2024.09.10.612293)) | Abdominal aorta, scRNA-seq of healthy donor arteries | CZ CELLxGENE [A Coding and Non-Coding Atlas of the Human Arterial Cell](https://cellxgene.cziscience.com/collections/8f17ac63-aaba-44b5-9b78-60f121da4c2f); dataset "scRNA-seq of vascular tissue" (`43245158-5ae1-4e71-a9a6-67eef49c26bc`) |
+| 3 | Control and aneurysmal **ascending aorta** | Li Y, Ren P, Dawson A, *et al.* (2020), *Single-Cell Transcriptome Analysis Reveals Dynamic Cell Populations and Differential Gene Expression Patterns in Control and Aneurysmal Human Aortic Tissue*, **Circulation** 142: 1374–1388. [doi:10.1161/CIRCULATIONAHA.120.046528](https://doi.org/10.1161/CIRCULATIONAHA.120.046528) | Ascending aorta of 8 patients with ascending thoracic aortic aneurysm and 3 controls, scRNA-seq | GEO [GSE155468](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE155468); Human Cell Atlas project `07073c12-8006-4710-a00b-23abdb814904` |
+| 4 | Aneurysmal and non-aneurysmal **thoracic aorta**, single nuclei | Chou EL, Chaffin M, Simonson B, *et al.* (2022), *Aortic Cellular Diversity and Quantitative Genome-Wide Association Study Trait Prioritization Through Single-Nuclear RNA Sequencing of the Aneurysmal Human Aorta*, **Arterioscler Thromb Vasc Biol** 42: 1355–1374. [doi:10.1161/ATVBAHA.122.317953](https://doi.org/10.1161/ATVBAHA.122.317953) | 13 samples (6 with thoracic aortic aneurysm, 7 without), snRNA-seq, 71,689 nuclei | Supplementary table **NIHMS1837492-supplement-Table_S3** of the [author manuscript (PMC9613617)](https://pmc.ncbi.nlm.nih.gov/articles/PMC9613617) |
+| 5 | Tabula Sapiens: Vasculature, **all aorta** cells (broader reference) | As dataset 1 | Aorta, all 21 annotated cell types of the dataset | As dataset 1 (dataset `a2d4d33e-4c62-4361-b80a-9be53d2e50e8`, tissue "aorta") |
+
+The tabs give, for each dataset, the cell types that markers were taken from, and how the markers were found.
+
+::: {.panel-tabset}
+
+#### 1. Tabula Sapiens, abdominal aorta
+
+Markers: Wilcoxon vs the other 6 cell types of this tissue in this dataset; padj<0.05, log2FC>1, pct>=0.25.
+
+| Cell type (as named in the dataset) | Cell class used here | Markers found |
+|---|---|---|
+| endothelial cell | Endothelial | 137 |
+| fibroblast | Fibroblast stromal | 775 |
+| macrophage | Macrophage | 138 |
+| pericyte | Pericyte mural | 270 |
+| smooth muscle cell | SMC | 76 |
+| CD4-positive, alpha-beta T cell | T cell | 156 |
+| CD8-positive, alpha-beta T cell | T cell | 38 |
+
+#### 2. Zhao et al. 2025
+
+Markers: Wilcoxon vs the other 5 cell types of this tissue in this dataset; padj<0.05, log2FC>1, pct>=0.25.
+
+| Cell type (as named in the dataset) | Cell class used here | Markers found |
+|---|---|---|
+| endothelial cell of artery | Endothelial | 1128 |
+| fibroblast | Fibroblast stromal | 496 |
+| lymphocyte | Lymphocyte leukocyte general | 136 |
+| macrophage | Macrophage | 1721 |
+| blood vessel smooth muscle cell | SMC | 626 |
+| microcirculation associated smooth muscle cell | SMC | 588 |
+
+#### 3. Li et al. 2020
+
+Markers: Wilcoxon vs other cell types (script 19) (top 100 genes per cell type; two label sets from the authors, `celltype` and the finer `celltype2`).
+
+| Cell type (authors' label) | Label set | Cell class used here | Markers kept |
+|---|---|---|---|
+| DC | celltype2 | Dendritic cell | 100 |
+| EC | celltype | Endothelial | 100 |
+| Fibroblast | celltype | Fibroblast stromal | 100 |
+| Fibroblast1 | celltype2 | Fibroblast stromal | 100 |
+| Fibroblast2 | celltype2 | Fibroblast stromal | 100 |
+| Monocyte | celltype2 | Monocyte | 100 |
+| NK | celltype | NK ILC | 100 |
+| NK | celltype2 | NK ILC | 100 |
+| Plasma | celltype | Plasma cell | 100 |
+| Plasma | celltype2 | Plasma cell | 100 |
+| Contractile SMC | celltype2 | SMC | 100 |
+| Fibromyocyte | celltype2 | SMC | 100 |
+| Proliferating SMC1 | celltype2 | SMC | 100 |
+| Proliferating SMC2 | celltype2 | SMC | 100 |
+| SMC1 | celltype | SMC | 100 |
+| SMC2 | celltype | SMC | 100 |
+| Stressed SMC | celltype2 | SMC | 100 |
+
+#### 4. Chou et al. 2022
+
+The supplementary table **NIHMS1837492-supplement-Table_S3** lists 1,480 marker genes for 14 nucleus clusters. For each gene it gives the cluster, the number of nuclei, the percentage of nuclei expressing it inside and outside the cluster, average expression, log fold change, adjusted p-value and AUC. The table is long, so it is summarised here (marker genes per cluster):
+
+| Cluster | Markers | Cluster | Markers |
+|---|---|---|---|
+| VSMC1 | 96 | Lymphatic endothelial | 188 |
+| VSMC2 | 34 | Lymphocyte | 175 |
+| VSMC3 | 28 | Macrophage | 232 |
+| Pericyte | 54 | Immune cells | 117 |
+| Fibroblast | 109 | Neuronal | 151 |
+| Endothelial1 | 113 | Adipocyte | 38 |
+| Endothelial2 | 101 | Mesothelial | 44 |
+
+#### 5. Tabula Sapiens, all aorta
+
+Markers: Wilcoxon vs the other 20 cell types of this tissue in this dataset; padj<0.05, log2FC>1, pct>=0.25.
+
+| Cell type (as named in the dataset) | Cell class used here | Markers found |
+|---|---|---|
+| B cell | B cell | 219 |
+| capillary endothelial cell | Endothelial | 1165 |
+| endothelial cell | Endothelial | 715 |
+| endothelial cell of artery | Endothelial | 956 |
+| vein endothelial cell | Endothelial | 1406 |
+| erythrocyte | Erythroid platelet | 74 |
+| fibroblast | Fibroblast stromal | 930 |
+| basophil | Granulocyte | 613 |
+| neutrophil | Granulocyte | 1179 |
+| endothelial cell of lymphatic vessel | Lymphatic endothelial | 482 |
+| macrophage | Macrophage | 1296 |
+| mast cell | Mast cell | 469 |
+| monocyte | Monocyte | 1259 |
+| natural killer cell | NK ILC | 441 |
+| pericyte | Pericyte mural | 672 |
+| plasma cell | Plasma cell | 359 |
+| smooth muscle cell | SMC | 1082 |
+| CD4-positive, alpha-beta T cell | T cell | 535 |
+| CD8-positive, alpha-beta T cell | T cell | 546 |
+| T cell | T cell | 115 |
+| mature NK T cell | T cell | 647 |
+
+:::
+
+### The 17 marker lists
+
+For each cell type, the markers from the five datasets were combined into one list: tier-1 genes first, then tier-2 genes.
+
+| Cell type | Tier 1 | Tier 2 | Genes in the list |
+|---|---|---|---|
+| Smooth muscle | 43 | 70 | 113 |
+| Pericyte | 10 | 48 | 58 |
+| Fibroblast | 66 | 0 | 66 |
+| Adipocyte | 15 | 0 | 15 |
+| Mesothelial | 14 | 0 | 14 |
+| Endothelial | 70 | 0 | 70 |
+| Macrophage | 53 | 45 | 98 |
+| Monocyte | 11 | 7 | 18 |
+| Dendritic cell | 19 | 4 | 23 |
+| Neutrophil | 16 | 0 | 16 |
+| Basophil | 4 | 14 | 18 |
+| Mast cell | 6 | 14 | 20 |
+| T cell | 37 | 31 | 68 |
+| NK cell | 22 | 20 | 42 |
+| B cell | 16 | 8 | 24 |
+| Plasma cell | 35 | 10 | 45 |
+| Erythrocyte | 20 | 0 | 20 |
+
+The full lists, as R code, are below. Open the code to see every gene of every cell type.
+
+```{r}
+#| label: markers-17
+#| code-fold: true
+#| code-summary: "The 17 marker lists (R code: every gene of every cell type)"
+## the 17 cell types and their marker genes (tier 1 first, then tier 2), as compiled from the five datasets above
+canonical_markers_17 <- list(
+  `Smooth muscle` = c(   # 113 genes: 43 tier 1, then 70 tier 2
+    "ITGA8", "SMTN", "DES", "MYOCD", "ACTC1", "KCNMB1", "RAMP1", "MYH10", "SLC22A3", "KALRN", "LMO7",
+    "ST6GAL2", "TRAK2", "PCDH7", "TNFRSF11B", "CDH13", "PRUNE2", "MYO1D", "SUSD5", "HSPA2", "SGCD", "FBXO32",
+    "FEZ1", "BMPR1B", "SGCB", "SUGCT", "INHBA", "CLIC4", "SHROOM3", "ARHGEF26", "TNFRSF12A", "CD151", "THRB",
+    "ITGA11", "EXT1", "ZNF385D", "GFPT1", "GLDN", "MYEF2", "CFL2", "ITGA3", "HACD1", "PFKM", "TAGLN", "ACTA2",
+    "MYH11", "MYL9", "SYNPO2", "TPM2", "MYLK", "CNN1", "CARMN", "ACTG2", "LMOD1", "PLN", "CSRP1", "RGS5",
+    "SORBS1", "RCAN2", "TPM1", "FLNA", "PDE3A", "ENAH", "DMD", "EDIL3", "ANGPT1", "NTRK3", "MSRB3", "NDUFA4L2",
+    "DSTN", "NEXN", "SORT1", "PDLIM3", "FHL1", "ITGB1", "PDGFA", "RYR2", "PRKG1", "C11orf96", "ID4", "GPR176",
+    "CSPG4", "PRR16", "AKAP6", "PDE1A", "CAP2", "HEY2", "PPP1R12B", "PDE5A", "CACNA1C", "TEAD3", "FBLIM1",
+    "ADIRF", "ITGA1", "CNTN4", "TTLL7", "VCL", "HCFC1R1", "RBPMS", "YAP1", "PLS3", "LDB3", "PDLIM7", "SPEG",
+    "SMOC2", "NPNT", "SLC25A4", "CRIP1", "ANO1", "EFHD1", "COL4A1", "MAP3K20", "MORF4L2"
+  ),
+  `Pericyte` = c(   # 58 genes: 10 tier 1, then 48 tier 2
+    "PDE1C", "STEAP4", "FAM162B", "COX4I2", "KCNJ8", "HIGD1B", "RGS6", "CCL8", "CCL19", "REM1", "NOTCH3",
+    "MCAM", "ACTA2", "TAGLN", "MYL9", "RGS5", "NDUFA4L2", "CSPG4", "ADGRL3", "SLC7A2", "RBPMS", "EPS8", "FHL5",
+    "EDNRA", "ITGA7", "SYNPO2", "RNF152", "ADAMTS4", "NTRK3", "C1QTNF1", "PDE3A", "CLSTN2", "COL4A1",
+    "CACNA1C", "ENPEP", "COL4A2", "DGKG", "CACNB2", "NFASC", "NCKAP5", "COL18A1", "CCDC102B", "CTNNA3",
+    "ARHGAP42", "CNR1", "SSTR2", "AVPR1A", "LGI4", "LDB3", "ATP1B2", "ANO1", "CDH6", "SUSD2", "CARMN", "ACTG2",
+    "ADRA2A", "HRC", "SLC2A4"
+  ),
+  `Fibroblast` = c(   # 66 genes: 66 tier 1, then 0 tier 2
+    "DCN", "FBN1", "TWIST2", "CXCL14", "SCARA5", "LUM", "MFAP5", "APOD", "FBLN1", "MMP2", "PRRX1", "SFRP2",
+    "PI16", "PDGFRL", "CFD", "NEGR1", "FGF7", "BOC", "COL6A3", "C1S", "SPON1", "VIT", "ABCA9", "PLA2G2A",
+    "ABCA6", "GAS1", "PCOLCE2", "SVEP1", "AOX1", "SLIT2", "ABCA8", "PODN", "DCLK1", "LOX", "PCOLCE", "IGF1",
+    "SNED1", "C1orf21", "MFAP2", "SPOCK1", "MXRA8", "CTSK", "F3", "LRP1", "UAP1", "LAMB1", "NOVA1", "NNMT",
+    "SRPX2", "GATA6", "SNAI2", "ANK2", "PMP22", "MEDAG", "PLPP3", "STEAP2", "MEIS1", "CTSF", "SLC19A2",
+    "HSD11B1", "SERPINE2", "CYGB", "PTPN13", "FOXP2", "OSMR", "PRICKLE2"
+  ),
+  `Adipocyte` = c(   # 15 genes: 15 tier 1, then 0 tier 2
+    "GPAM", "AQP7", "PLIN4", "PNPLA2", "PLIN1", "ADIPOQ", "CIDEA", "CIDEC", "LEP", "LIPE", "TUSC5", "TENM3",
+    "ACO1", "SLC19A3", "FASN"
+  ),
+  `Mesothelial` = c(   # 14 genes: 14 tier 1, then 0 tier 2
+    "PRG4", "MUC16", "CALB2", "BNC1", "ITLN1", "LRRN4", "MSLN", "UPK1B", "UPK3B", "WT1", "RBFOX1", "WWC1",
+    "CA12", "FRAS1"
+  ),
+  `Endothelial` = c(   # 70 genes: 70 tier 1, then 0 tier 2
+    "VWF", "PECAM1", "EMCN", "CDH5", "FLT1", "MMRN1", "ACKR1", "PLVAP", "CLEC14A", "TIE1", "FLT4", "NOS3",
+    "EGFL7", "TEK", "ERG", "CLDN5", "TFF3", "CCL21", "PROX1", "SOX17", "SOX18", "KDR", "HEY1", "GJA5", "LDB2",
+    "ADGRL4", "RAMP3", "LIFR", "PALMD", "PODXL", "CALCRL", "DOCK9", "F8", "MTUS1", "HEG1", "SPRY1", "PTPRM",
+    "GPM6A", "ITGB4", "PIK3R3", "EPB41L4A", "PLPP1", "NOTCH4", "HSPG2", "RASGRF2", "ZNF521", "ITGA6",
+    "RAPGEF5", "ID1", "TNFRSF10D", "CCL14", "SLCO2A1", "CYYR1", "PTPRB", "DIPK2B", "NOSTRIN", "TCF4", "PLAT",
+    "RAPGEF4", "IFI27", "RAPGEF3", "TMTC1", "TSPAN7", "SHANK3", "EFNA1", "ADCY4", "MRTFB", "CFI", "EPAS1",
+    "OLFM1"
+  ),
+  `Macrophage` = c(   # 98 genes: 53 tier 1, then 45 tier 2
+    "CD163", "STAB1", "MERTK", "C1QC", "VSIG4", "C1QB", "C1QA", "F13A1", "MARCO", "MSR1", "SPI1", "MS4A6A",
+    "ITGAM", "LYVE1", "MAFB", "SIGLEC1", "CD86", "FOLR2", "MS4A7", "AIF1", "FCER1G", "FCGR1A", "CD68", "TREM2",
+    "SLCO2B1", "LILRB5", "MS4A4A", "TTYH3", "RBPJ", "FPR3", "SLC9A9", "IGSF21", "SLC16A10", "MYO5A", "AP2A2",
+    "PSD3", "MAN1A1", "RGL1", "FCGR2B", "GPR34", "FCGBP", "CCL3", "CCL3L3", "C2", "PLD3", "MS4A14", "SCN9A",
+    "SLC37A2", "SLAMF8", "TMEM37", "MYO7A", "TSPAN33", "GAS2L3", "CSF1R", "LYZ", "CD14", "FGD2", "CYBB",
+    "MTSS1", "SLC1A3", "ADAP2", "CTSS", "IL10RA", "SH2B3", "KYNU", "TFEC", "PRKAG2", "RUNX1", "GRK3", "CPVL",
+    "TFRC", "NCKAP1L", "RNASE6", "LILRB1", "C3AR1", "S100A9", "LGALS9", "DOK2", "PARVG", "LY86", "IL10",
+    "NLRP3", "RNASE2", "LILRB4", "SIGLEC9", "MPEG1", "MS4A4E", "TRPS1", "CCR1", "OLR1", "CXCL3", "HMOX1",
+    "CSF2RA", "CD163L1", "IRF8", "HLA-DQA1", "IRF5", "IFI30"
+  ),
+  `Monocyte` = c(   # 18 genes: 11 tier 1, then 7 tier 2
+    "FCN1", "EREG", "CCR2", "CD300E", "SERPINB2", "ASGR2", "SLC46A2", "LILRA1", "CD1D", "TM4SF20", "PRAM1",
+    "S100A9", "LYZ", "CTSS", "CD14", "CSF1R", "RNASE2", "RETN"
+  ),
+  `Dendritic cell` = c(   # 23 genes: 19 tier 1, then 4 tier 2
+    "IDO1", "FLT3", "BATF3", "IRF7", "PLD4", "CLEC9A", "CLEC10A", "CD1C", "CD1E", "CLEC4C", "LILRA4", "XCR1",
+    "PTCRA", "PHEX", "CYP2E1", "DRD4", "TLR10", "SMPD3", "CIB2", "CPVL", "IRF8", "HLA-DQA1", "P2RY6"
+  ),
+  `Neutrophil` = c(   # 16 genes: 16 tier 1, then 0 tier 2
+    "S100P", "CXCR2", "FCGR3B", "CXCR1", "CMTM2", "PROK2", "MGAM", "ARG1", "MMP9", "FPR2", "MME", "KCNJ15",
+    "CYP4F3", "MGAM2", "BTNL8", "DGAT2"
+  ),
+  `Basophil` = c(   # 18 genes: 4 tier 1, then 14 tier 2
+    "CCR3", "CLC", "ENPP3", "ADCYAP1", "CPA3", "MS4A2", "HDC", "FCER1A", "TPSB2", "TPSD1", "TPSAB1", "RHEX",
+    "KIT", "SLC8A3", "CDK15", "SLC38A11", "ADAM12", "RD3"
+  ),
+  `Mast cell` = c(   # 20 genes: 6 tier 1, then 14 tier 2
+    "CTSG", "SIGLEC6", "CMA1", "NRCAM", "VWC2", "LIF", "TPSB2", "MS4A2", "TPSAB1", "CPA3", "SLC18A2", "KIT",
+    "IL1RL1", "RGS13", "HDC", "FCER1A", "RHEX", "RD3", "GCSAML", "NTM"
+  ),
+  `T cell` = c(   # 68 genes: 37 tier 1, then 31 tier 2
+    "CD8A", "IL7R", "BCL11B", "CD96", "LCK", "CD8B", "THEMIS", "ITK", "CD6", "CD3D", "CD2", "CD3E", "CD3G",
+    "TRAC", "TRBC1", "TRBC2", "CD40LG", "CD5", "GZMK", "ICOS", "TRAT1", "LEF1", "TCF7", "CTLA4", "IL2RA",
+    "FOXP3", "ZC3HAV1", "CAMK4", "PBX4", "ZNF831", "SPOCK2", "CDC14A", "NCK2", "KAT2B", "DTHD1", "GPR171",
+    "SLAMF1", "CD247", "CD7", "ZAP70", "STAT4", "CDC42SE2", "PIP4K2A", "LEPROTL1", "TXK", "KLRD1", "PRKCQ",
+    "RUNX3", "APBA2", "RASA3", "SLFN12L", "SCML4", "OXNAD1", "SAMD3", "PRF1", "RASGRP1", "PYHIN1", "SLA2",
+    "GNLY", "IPCEF1", "SLAMF6", "EVL", "MYBL1", "CCL5", "KLRB1", "TMIGD2", "CRTAM", "KRT81"
+  ),
+  `NK cell` = c(   # 42 genes: 22 tier 1, then 20 tier 2
+    "SH2D1B", "KLRF1", "KLRC1", "NCR3", "XCL2", "TRDC", "NCAM1", "XCL1", "EOMES", "NKG7", "FGFBP2", "CD160",
+    "GZMA", "NCR1", "TBX21", "GZMH", "KIR2DL4", "B3GNT7", "KLRC2", "CSF2", "CD244", "TRGC1", "GNLY", "PRF1",
+    "KLRD1", "CD247", "KLRB1", "CD7", "KRT86", "TXK", "CCL5", "CTSW", "PTGDR", "CMC1", "SAMD3", "ZAP70",
+    "PTPN4", "STAT4", "EVL", "FAM177A1", "TMIGD2", "CLIC3"
+  ),
+  `B cell` = c(   # 24 genes: 16 tier 1, then 8 tier 2
+    "BLK", "BANK1", "TNFRSF13C", "FCRL1", "PAX5", "MS4A1", "SPIB", "CXCR5", "CD22", "CD19", "FCRLA", "CD24",
+    "CR2", "IGHD", "NIBAN3", "P2RX5", "POU2AF1", "CD79A", "IGHM", "GNG7", "TP53INP1", "RHBDD1", "DCC",
+    "RASSF6"
+  ),
+  `Plasma cell` = c(   # 45 genes: 35 tier 1, then 10 tier 2
+    "IGHG1", "IGKC", "IGHA1", "JCHAIN", "SDC1", "MZB1", "FKBP11", "CD38", "TNFRSF17", "IGHG3", "IGHA2",
+    "DERL3", "IGHG2", "IGLC3", "IGHG4", "IGLC2", "TXNDC5", "XBP1", "GNB3", "IL5RA", "PLPP5", "HSD17B8", "MANF",
+    "SIL1", "EHMT1", "SYVN1", "TAPBPL", "EDEM2", "DERL1", "LMAN2", "SEC61A1", "BHLHA15", "PSAT1", "PRSS16",
+    "MESP1", "POU2AF1", "CD79A", "IGHM", "FAAH2", "TP53INP1", "PDK1", "TMEM163", "RHBDD1", "FCRL5", "RASSF6"
+  ),
+  `Erythrocyte` = c(   # 20 genes: 20 tier 1, then 0 tier 2
+    "HBB", "HBA1", "HBA2", "HBD", "AHSP", "ALAS2", "HBQ1", "HBM", "EPB42", "SLC4A1", "CA1", "GYPA", "GYPB",
+    "RHAG", "TRIM58", "RUNDC3A", "PDZK1IP1", "HEMGN", "KRT1", "GLRX5"
+  )
+)
+```
+
+The run read its marker lists from the file `canonical_markers_control.R` (see Settings and files). The check below compares those lists, as the run exported them, with the lists printed on this page:
+
+```{r}
+#| label: markers-check
+used_file <- file.path(res_dir, "_export_from_rds", study, "canonical_markers.csv")
+if (file.exists(used_file)) {
+  used <- fread(used_file)
+  marker_check <- rbindlist(lapply(names(canonical_markers_17), function(ct) {
+    u <- used[cell_type == ct, gene]
+    data.table(cell_type = ct, genes_on_this_page = length(canonical_markers_17[[ct]]), genes_used_by_run = length(u),
+               same_genes = setequal(u, canonical_markers_17[[ct]]))
+  }))
+  fwrite(marker_check, file.path(r_out, "marker_lists_page_vs_run.csv"))
+  marker_check
+} else cat("The run's exported marker file was not found:", used_file, "\n")
+```
+
+If `same_genes` is `TRUE` for every cell type, the plots below were made with exactly the lists shown on this page.
+
+### How many markers are on the CosMx 6K panel
+
+CosMx measures a fixed panel of about 6,000 genes. It does not measure the whole transcriptome, as the reference datasets did. **Only the markers that are on the panel can be shown and used.** The run matched every marker to the panel:
+
+- a gene's former symbol is used if the current one is missing (TUSC5 is TRARG1 on the panel);
+- combined probes such as `IGHG1/2` count for each of the genes they carry.
+
+The table gives, for each cell type, how many of its markers were found on the panel in this **AAA** run.
+
+```{r}
+#| label: panel-coverage
+cm_panel <- fread(file.path(n_dir, "canonical_markers_on_panel.csv"))
+cm_panel[, pct_on_panel := round(100 * n_on_panel / n_markers, 1)]
+panel_cov <- cm_panel[, .(cell_type, markers_in_list = n_markers, found_on_6K_panel = n_on_panel, pct_on_panel)]
+fwrite(panel_cov, file.path(r_out, "markers_found_on_panel_per_celltype.csv"))
+panel_cov
+```
+
+**What this means for the plots below.** The dot plots of a cell type can only show the markers found on the panel. A cell type with few markers on the panel, such as some immune cell types or erythrocytes, has less evidence behind it. It should be named with more care.
+
+### The markers found on the panel, cell type by cell type
+
+The genes found on the panel for **smooth muscle cells** in this AAA run:
+
+```{r}
+#| label: found-smc
+#| comment: ""
+found <- setNames(lapply(cm_panel$on_panel, function(x) if (is.na(x) || x == "") character(0) else strsplit(x, ", ", fixed = TRUE)[[1]]),
+                  cm_panel$cell_type)
+r_vector <- function(ct) {                       # prints e.g.  smooth_muscle_found_in_Control <- c("ACTA2", ...)
+  g <- paste0('"', found[[ct]], '"')
+  lines <- split(g, ceiling(seq_along(g) / 8))
+  paste0(tolower(safe_name(ct)), "_found_in_", study, " <- c(  # ", length(g), " of ", cm_panel[cell_type == ct, n_markers], " markers\n  ",
+         paste(vapply(lines, paste, "", collapse = ", "), collapse = ",\n  "), "\n)")
+}
+writeLines(vapply(names(found), r_vector, ""), file.path(r_out, "markers_found_on_panel_as_R_vectors.R"))
+cat(r_vector(grep("^Smooth", names(found), value = TRUE)[1]), "\n")
+```
+
+::: {.callout-note collapse="true" title="The markers found on the panel for all 17 cell types (click to open)"}
+```{r}
+#| label: found-all
+#| echo: false
+#| comment: ""
+cat(vapply(names(found), r_vector, ""), sep = "\n\n")
+```
+:::
+
+The markers **not** on the panel are listed in the `not_on_panel` column of `canonical_markers_on_panel.csv`.
+
+## Reading the clusters with the 17 marker lists
+
+### Dot plots of the 17 cell types
+
+Dot plots show two things at once for every marker (x axis) in every cluster (y axis):
+
+- the **colour** is the gene's average expression in the cluster, scaled across clusters (red = high, blue = low);
+- the **size** is the percentage of the cluster's cells in which the gene is detected.
+
+In CosMx data, many genes are detected in only a small fraction of cells. To keep differences visible, dot size reaches its maximum at a **cap**: every dot at or above the cap has the largest size. The run drew all plots at caps of 5, 7, 10, 12, 15 and 18%. This page shows **12%** and **18%**. The 18% cap separates genes detected in many cells, and the 12% cap makes differences between rarely detected genes easier to see. Each plot shows only the markers of that cell type found on the 6K panel, in list order. The plot's subtitle gives how many of the list's markers that is.
+
+<details>
+<summary>Python code: dot plots</summary>
+
+```python
+def dot_plot(DOT, genes, lv, cap, title, sub, f):
+    """DOT = dict(avg_expm1: DataFrame genes x clusters, pct: DataFrame genes x clusters)."""
+    if have(f) and have(f.replace(".tiff", "_values.csv")):
+        return
+    genes = [g for g in dict.fromkeys(genes) if g in DOT["pct"].index]
+    if not genes:
+        msg("dot plot skipped (no genes on panel):", os.path.basename(f))
+        return
+    avg = DOT["avg_expm1"].loc[genes, lv].values
+    la = np.log1p(avg)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        zs = (la - la.mean(1, keepdims=True)) / la.std(1, ddof=1, keepdims=True)
+    zs = np.clip(np.nan_to_num(zs), -2.5, 2.5)
+    pct = 100 * DOT["pct"].loc[genes, lv].values
+    G, K = len(genes), len(lv)
+    w, h = max(8, 0.28 * G + 4), max(6, 0.35 * K + 3)
+    fig, ax = plt.subplots(figsize=(w, h))
+    xx, yy = np.meshgrid(np.arange(G), np.arange(K), indexing="ij")
+    smax = 110
+    sizes = np.clip(pct, 0, cap) / cap * smax
+    sc = ax.scatter(xx.ravel(), yy.ravel(), s=sizes.ravel(), c=zs.ravel(), cmap=LinearSegmentedColormap.from_list(
+        "d", ["#2166AC", "#D9D9D9", "#B2182B"]), vmin=-2.5, vmax=2.5, edgecolors="none")
+    ax.set_xticks(range(G))
+    ax.set_xticklabels(genes, rotation=90, fontsize=8)
+    ax.set_yticks(range(K))
+    ax.set_yticklabels(lv)
+    ax.set_xlim(-0.7, G - 0.3)
+    ax.set_ylim(-0.7, K - 0.3)
+    ax.set_xlabel("Gene")
+    ax.set_ylabel("InSituType cluster")
+    ax.set_title(f"{title}\n{sub}", loc="left", fontsize=9, fontweight="bold")
+    cb = fig.colorbar(sc, ax=ax, fraction=0.03, pad=0.01)
+    cb.set_label("Average expression\n(scaled z, per gene)", fontsize=8)
+    hs = [plt.scatter([], [], s=v / cap * smax, c="grey") for v in np.linspace(cap / 4, cap, 4)]
+    ax.legend(hs, [f"{v:g}" for v in np.linspace(cap / 4, cap, 4)], title=f"Percent expressed\n(>= {cap}% = max size)",
+              loc="upper left", bbox_to_anchor=(1.12, 1), frameon=False, fontsize=8, title_fontsize=8)
+    savefig(fig, f)
+    pd.DataFrame({"avg.exp": avg.ravel(), "pct.exp": pct.ravel(), "features.plot": np.repeat(genes, K),
+                  "id": np.tile(lv, G), "avg.exp.scaled": zs.ravel()}).to_csv(f.replace(".tiff", "_values.csv"), index=False)
+```
+
+</details>
+
+
+```{r}
+#| label: dotplots
+#| echo: false
+#| results: asis
+cat("::: {.panel-tabset}\n\n")
+for (cap in caps_shown) {
+  cat("#### Cap ", cap, "%\n\n", sep = "")
+  dd <- file.path(n_dir, paste0("dotplot_", cap, "%"))
+  items <- setNames(file.path(dd, sprintf("%02d_%s.tiff", seq_along(canonical_markers_17), safe_name(names(canonical_markers_17)))),
+                    names(canonical_markers_17))
+  items <- c(items[file.exists(items)], "Unique genes, all clusters" = file.path(dd, "unique_genes_per_cluster", "00_all_clusters.tiff"))
+  tabs(items, 5, paste0("dotplot_", cap))
+}
+cat(":::\n\n")
+```
+
+**How to read them.** A cluster belongs to a cell type when the row of that cluster has large, red dots for many of the cell type's markers. Compare the two caps: a gene detected in, say, 10% of a cluster's cells has a full-size dot at the 12% cap but a smaller one at the 18% cap. The run also saved dot plots of each cluster's unique genes (`dotplot_<cap>%/unique_genes_per_cluster/cluster_<k>.tiff`), and the values behind every dot plot (`*_values.csv`).
+
+## Cell typing using canonical gene markers of cell types and unique genes from FindAllMarkers per cluster
+
+The clusters above were learned from **all** panel genes, without any marker list. This section names them. Two independent lines of evidence are used, and they are kept apart until the names are given:
+
+1. **Canonical markers.** For each of the 17 cell types, the markers of its list that are clearly and specifically expressed in a cluster: higher there than in the other clusters, and detected in a visible share of its cells.
+2. **Unique genes (FindAllMarkers).** The genes that FindAllMarkers finds significant in a cluster, ranked by `pct.1` (the share of the cluster's cells that detect the gene), that are among the top *N* genes of that cluster and among the top *N* of no other cluster.
+
+The canonical markers say which cell type a cluster is. The unique genes say what sets the cluster apart, which is often its cell state, and they are found without any prior list.
+
+::: {.callout-note title="Why marker genes are read on clusters, not on single cells"}
+Marker genes alone do not type single cells reliably in spatial data (Danaher P., *On cell typing with marker genes*, Bruker Spatial Biology, 2024). Two things work against them. Background counts (false detections, and transcripts assigned to the wrong cell at segmentation) place marker counts in cells that do not express the gene. Variable detection efficiency misses the gene in cells that do express it. Here the markers are not used to type single cells. They are read on clusters that the whole expression profile has already defined, where the mean over many cells is stable.
+
+The same point explains how the dot plots are read. A faint pink dot of a smooth muscle gene in a macrophage cluster is the background expected in CosMx data, not smooth muscle expression, so it is ignored. Only red dots of visible size count.
+:::
+
+```{r}
+#| label: ct-settings
+#| code-fold: true
+#| code-summary: "R code: settings of the cell typing, and the names given to the clusters (ct_spec)"
+run_name      <- paste0(study, "_", qc_tag)                     # name of the cell-typing workbook
+ct_dir        <- file.path(res_dir, "Celltyping_Results")     # results of the cell typing (replaced at every run)
+ct_cap_read   <- 18      # dot-plot values the markers are read from (z and % expressed are the same at every cap)
+z_min         <- 0.5     # "red": scaled average expression at least 0.5 (z, across clusters); markers are expressed at lower levels in this tissue (as in Control)
+pct_min       <- 3       # "a visible dot": detected in at least 3% of the cluster's cells (smaller dots, as in Control)
+top_n_unique  <- 100     # unique genes: the top N genes of each cluster ranked by pct.1, kept if in no other cluster's top N
+n_unique_plot <- 20      # unique genes shown in the dot plots: the first 20 by pct.1
+caps_ct       <- c(10, 12, 15, 18)                              # dot-plot caps (%) of the labelled dot plots
+lnc_genes     <- c("LINC02398", "AC005332.9", "AC024901.1-1", "AC024901.1-2", "AC024901.1-3")   # lncRNAs of interest
+
+## the names given to the clusters (decided from the evidence of chunks ct-read to ct-evidence; see the page).
+## Rows are in the order used in the legends and plots. marker_list = the canonical list that names the cluster
+## ("" when no list does); basis = the genes the cell state rests on. n_expected = the cells of the cluster in the run that was
+## named (Results/N14): the script stops if a cluster of the run has another size, so that a name can never go to another
+## cluster. The code is the label of the plots by cell type. matched_state = the name under which the cluster is compared
+## with Control and TAA in the differential expression (Control canonical contractile SMCs = Contractile SMCs, Control
+## activated remodeling SMCs = Synthetic SMCs, Control adventitial-like fibroblasts = Adventitial fibroblasts).
+ct_spec <- fread(sep = "|", quote = "", colClasses = c(n_expected = "integer"), text = "
+cluster|cell_type|code|cell_state|marker_list|basis|matched_state|n_expected
+i|Smooth muscle cells|Smooth muscle cells 1|Contractile SMCs|Smooth muscle|SLC25A4, CAP2, ITGA8, ITGB1, PDGFA, LMO7 and VCL are reddest here, with CACNA1C and NDUFA4L2, contractile and mural genes; no significant FindAllMarkers gene|Contractile SMCs|280
+l|Smooth muscle cells|Smooth muscle cells 2|Synthetic SMCs|Smooth muscle|PDE1A, RAMP1, HEY2, THRB, RCAN2, ST6GAL2 and MAP3K20 are reddest here; PDE1A and FHL2 lead its FindAllMarkers list (362 genes), which also holds ZEB2, FZD7, ACVR1 and STAT1, and CXCR2, CD28 and IL1R2, so some cells may be doublets with immune cells; RAMP1 is shared with the Control activated remodeling SMCs|Synthetic SMCs|1962
+e|Pericytes|Pericytes 1|Transitional mural cells|Pericyte|CCL19, AVPR1A, TAGLN, ACTG2 and COL4A1 are reddest here; TAGLN, ACTG2 and COL4A1 are shared with the smooth muscle list, and the core pericyte genes KCNJ8, HIGD1B and COX4I2 are not highest here, so these are mural cells between pericytes and SMCs; no significant FindAllMarkers gene|Transitional mural cells|411
+k|Pericytes|Pericytes 2|Pericytes|Pericyte|CSPG4 (the largest red dot of the pericyte list) and COX4I2 are reddest here; its FindAllMarkers list (1,089 genes) is led by mixed genes (RASA4, F2RL3, TPSAB1/2, APOE, HBA1/2, CLDN5, CFD), so neighbouring cells may contribute|Pericytes|5229
+a|Fibroblasts|Fibroblasts 1|Matrix fibroblasts|Fibroblast|BOC, FBN1, MXRA8 and PTPN13 are reddest here, genes of matrix-producing fibroblasts; no significant FindAllMarkers gene|Matrix fibroblasts|377
+b|Fibroblasts|Fibroblasts 2|Adventitial fibroblasts|Fibroblast|FBLN1, C1S, MFAP2, MMP2 and NNMT are reddest here, genes of complement-rich adventitial fibroblasts; its one FindAllMarkers gene (ADAM22) is also significant in h|Adventitial fibroblasts|645
+d|Stromal cells|Stromal cells|Mesenchymal stromal cells||MED15, RASA4, AC024901.1-1, CXADR, KRT18, TWIST1, PTN, FZD1, FZD8, ZBTB16 and NR2F2 are among the genes of its FindAllMarkers list (564 genes); markers of many canonical lists are raised and none dominates, while the mesenchymal genes TWIST1, PTN and NR2F2 are among its markers, so it is named mesenchymal stromal cells; its programme (MED15, KRT18, CXADR, AC024901.1-1) is shared with the Control activated remodeling SMCs|Mesenchymal stromal cells|4919
+m|Endothelial cells|Endothelial cells|Microvascular ECs|Endothelial|MMRN1, ERG, SOX17, PECAM1, CCL14, HEY1 and HEG1 are reddest here; no significant FindAllMarkers gene|Microvascular ECs|277
+c|Macrophages|Macrophages|Inflammatory macrophages|Macrophage|FCGR1A/BP, IL10, NLRP3 and CTSS are reddest here; XCL1/2, RGS1, FCGR1A/BP and RGS2 are among its FindAllMarkers genes (509), and the NK genes XCL1/2 are also raised, so NK cells may be mixed in|Inflammatory macrophages|7705
+j|Macrophages|Myeloid cells|Tissue-resident macrophages|Macrophage|PRKAG2, IRF5 and C1QA are reddest here, with ITGAM at a small dot, and dendritic-cell genes (FLT3, TLR10, LILRA4) also raised, so the cluster is labelled myeloid cells by cell type; no significant FindAllMarkers gene|Tissue-resident macrophages|258
+g|Lymphocytes|Lymphocytes|Naive/memory lymphocytes|T cell|ITK, IL2RA, KAT2B, CD40LG, IL7R and TRAC are reddest here, with the naive/memory genes IL7R and CD40LG, and B-cell genes (CD19, CD79A, PAX5, BLK, CXCR5) equally raised, so T and B cells share this cluster; no significant FindAllMarkers gene|T and B lymphocytes|351
+n|Plasma cells|Plasma cells|Plasma cells|Plasma cell|IGHG1/2, IGKC, IGLC1/2, IGHA1, XBP1 and JCHAIN are reddest here, and IGHG1/2, IGLL1, IGKC, IGHV1-69, IGLL5 and IGLC1/2 lead its FindAllMarkers list (168 genes)|Plasma cells|2455
+f|Low-quality cells|Low-quality cells 1|Low-quality cells 1||only AIF1 is specific on any list; its 7 FindAllMarkers genes are led by the mitochondrial COX2 and COX1, with ICAM1, FGL2 and ATRX|Not compared (low quality)|2828
+h|Low-quality cells|Low-quality cells 2|Low-quality cells 2||markers of no list dominate; its FindAllMarkers genes (197: PIAS1, SOX9, PDGFRA, BCHE, APOA1, MS4A2) come from unrelated cell types|Not compared (low quality)|3750
+")
+
+ct_spec[is.na(marker_list), marker_list := ""]
+spec_order <- ct_spec$cluster
+```
+
+```{r}
+#| label: ct-check-spec
+#| echo: false
+key_ct <- fread(file.path(n_dir, "cluster_key_and_counts.csv"))
+key_ct[, cluster := as.character(cluster)]
+if (!setequal(ct_spec$cluster, key_ct$cluster))
+  stop("the clusters of this run (", paste(key_ct$cluster, collapse = " "), ") differ from those named in ct_spec (",
+       paste(sort(ct_spec$cluster), collapse = " "), "). Name every cluster of this run in ct_spec.")
+stopifnot("each cluster must have its own code" = !anyDuplicated(ct_spec$code),
+          "each cluster must have its own cell state" = !anyDuplicated(ct_spec$cell_state),
+          "each cluster needs a matched_state (its name across Control, TAA and AAA)" = all(!is.na(ct_spec$matched_state) & nzchar(ct_spec$matched_state)),
+          "marker_list must be one of the 17 lists, or empty" = all(ct_spec$marker_list %in% c("", names(canonical_markers_17))))
+ct_spec <- merge(ct_spec, key_ct[, .(cluster, n_cells, median_transcripts = if ("median_transcripts" %in% names(key_ct)) median_transcripts else NA_real_)],
+                 by = "cluster")[match(spec_order, cluster)]
+bad_n <- ct_spec[n_cells != n_expected]
+if (nrow(bad_n))
+  stop("the clusters of this run have other sizes than the clusters that were named (", paste(bad_n[, sprintf("%s: %s cells, named with %s", cluster, n_cells, n_expected)], collapse = "; "),
+       "): this is another clustering, and the names of ct_spec do not belong to it. Check n_dir_use.")
+lv_abc <- sort(ct_spec$cluster)                                  # clusters in alphabetical order (tables)
+```
+
+### Step 1: the canonical markers expressed in each cluster, cell type by cell type
+
+**The rule.** A marker counts as **expressed** in a cluster when its dot in the cell type's dot plot is red, with a scaled average expression (z, across the `r length(lv_abc)` clusters) of at least **`r z_min`**, and visible, detected in at least **`r pct_min`%** of the cluster's cells. This is how the dot plots are read by eye, written as a rule so that the reading is the same every time and can be repeated on other runs. The values are those of the run's own dot plots shown above (`dotplot_`r ct_cap_read`%/<NN>_<cell type>_values.csv`; z and percentage are the same at every cap, only the drawing of the dot size changes).
+
+**Why the threshold is lower for AAA.** In the combined runs a marker counts from z = 1 (clearly red). In this AAA run, as in the Control run, the canonical markers are expressed at lower levels: in its dot plots most markers reach pink to light-red dots rather than deep red, the dots are small, and markers of several lists are raised in the same cluster. With z >= 1 many of the markers that set a cluster apart would be missed. For this page a marker therefore counts from z >= `r z_min`, detected in at least `r pct_min`% of the cluster's cells, the same values as on the Control page. The markers highest in a cluster are still listed first, so the strongest evidence stays at the top of each table.
+
+**How the tables are ordered.** In each cluster, the expressed markers are listed from the highest expression to the lowest (z, then percentage). A gene in **bold** is reddest in this cluster of all clusters whose dot for the gene is visible (detected in at least `r pct_min`% of their cells): a red dot too small to see does not outweigh a large red one. A gene that is not in bold is expressed here but is even redder in another cluster, as happens for genes shared by two states of one cell type (for example, two smooth muscle clusters).
+
+```{r}
+#| label: ct-read
+#| code-fold: true
+#| code-summary: "R code: Step 1, the canonical markers expressed in each cluster, read from the run's dot-plot values"
+## A. the canonical markers expressed in each cluster, list by list, read from the run's dot-plot values
+read_dot_values <- function(cap) rbindlist(lapply(seq_along(canonical_markers_17), function(i) {
+  ct <- names(canonical_markers_17)[i]
+  f  <- file.path(n_dir, paste0("dotplot_", cap, "%"), sprintf("%02d_%s_values.csv", i, safe_name(ct)))
+  if (!file.exists(f)) return(NULL)                              # no marker of this cell type on the panel
+  d <- fread(f)
+  data.table(cell_type = ct, gene = as.character(d$features.plot), cluster = as.character(d$id),
+             z = round(d$avg.exp.scaled, 3), pct = round(d$pct.exp, 2))
+}))
+dv <- read_dot_values(ct_cap_read)
+stopifnot("no dot-plot values found - check n_dir and ct_cap_read" = nrow(dv) > 0)
+## the cluster where the gene is reddest, among the clusters where its dot is visible (a red dot too small to see
+## does not count against a large red one; if no cluster reaches pct_min, all clusters are compared)
+dv[, highest_in := { v <- pct >= pct_min; if (any(v)) cluster[v][which.max(z[v])] else cluster[which.max(z)] }, by = .(cell_type, gene)]
+dv[, highest_here := highest_in == cluster]
+on_lists <- unique(dv[, .(cell_type, gene)])[, n_lists := .N, by = gene]
+dv[on_lists, on = .(cell_type, gene), list_specific := i.n_lists == 1]   # the gene is in this list only
+## expressed = clearly red AND a visible dot; ranked from highest to lowest expression (z, then % expressed)
+sel <- dv[z >= z_min & pct >= pct_min]
+sel[, ct_order := match(cell_type, names(canonical_markers_17))]
+setorder(sel, ct_order, cluster, -z, -pct)
+sel[, rank_in_cluster := seq_len(.N), by = .(cell_type, cluster)]
+n_on_panel <- dv[, .(n_on_panel = uniqueN(gene)), by = cell_type]   # markers of each list on the panel
+
+## one table per cell type: the genes expressed in each cluster, highest first (bold = highest in this cluster)
+expressed_table <- function(ct) {
+  s <- sel[cell_type == ct]
+  out <- data.table(cluster = lv_abc)
+  g <- s[, .(n = .N, n_highest_here = sum(highest_here),
+             genes = paste(ifelse(highest_here, paste0("**", gene, "**"), gene), collapse = ", ")), by = cluster]
+  out <- merge(out, g, by = "cluster", all.x = TRUE)
+  out[is.na(n), `:=`(n = 0L, n_highest_here = 0L, genes = "-")]
+  out
+}
+```
+
+```{r}
+#| label: ct-tables-per-celltype
+#| echo: false
+#| results: asis
+cat("::: {.panel-tabset}\n\n")
+for (ct in names(canonical_markers_17)) {
+  tb <- expressed_table(ct)
+  cat("#### ", ct, "\n\n", sep = "")
+  cat(sprintf("%d markers of this list are on the panel; %d cluster(s) express at least one of them.\n\n",
+              n_on_panel[cell_type == ct, n_on_panel], sum(tb$n > 0)))
+  print(knitr::kable(tb[, .(Cluster = cluster, `Markers expressed` = n, `Highest in this cluster` = n_highest_here,
+                            `Genes expressed, highest first (bold = reddest in this cluster)` = genes)], format = "pipe"))
+  cat("\n\n")
+}
+cat(":::\n\n")
+```
+
+**How to read them.** Read a tab from top to bottom. A cluster of the cell type has a long list of bold genes. Other clusters have no gene, or a few genes that are not in bold. A short list of bold genes in a very small cluster deserves caution: the z-score of a small cluster moves more by chance, and Step 2 checks whether such genes form a coherent set.
+
+### Step 2: all the markers of a cluster together, and the name it is given
+
+The markers expressed in a cluster are now taken from all 17 lists at once. One dot plot per cluster shows every one of them, grouped by list. Each list is then counted in three ways:
+
+- **expressed**: markers of the list that pass the rule of Step 1;
+- **highest here**: those that are reddest in this cluster of all clusters;
+- **list-specific and highest here**: those that, in addition, belong to this list only.
+
+The third count matters because some lists share genes. ACTA2, TAGLN, MYL9 and RGS5, for example, are in both the smooth muscle and the pericyte lists, and COL4A1 is in both the pericyte and smooth muscle lists. Counting the genes that belong to one list only keeps a smooth muscle cluster from being called a pericyte cluster on shared genes, and the reverse. A cluster is named after the list with the most list-specific markers that are highest in it. The cell state then follows from which of those markers, and which unique genes (Step 3), are highest.
+
+```{r}
+#| label: ct-evidence
+#| code-fold: true
+#| code-summary: "R code: Step 2, the markers of every list counted in each cluster, and the reasoning written out"
+## B. per cluster and list: markers expressed, how many are highest in this cluster, how many of those are in this list only
+tally <- sel[, .(n_expressed = .N, n_highest_here = sum(highest_here), n_list_specific_highest = sum(highest_here & list_specific),
+                 mean_z = round(mean(z), 2), mean_pct = round(mean(pct), 1),
+                 top_genes = paste(head(gene[highest_here], 8), collapse = ", ")), by = .(cluster, cell_type)]
+tally <- merge(tally, n_on_panel, by = "cell_type")
+tally[, pct_of_list := round(100 * n_expressed / n_on_panel)]
+setorder(tally, cluster, -n_list_specific_highest, -n_highest_here, -n_expressed)
+tally[, rank_list := seq_len(.N), by = cluster]
+fam_n <- fread(file.path(n_dir, "05_findallmarkers", "FindAllMarkers_significant.csv"))[, .N, by = .(cluster = as.character(cluster))]
+evidence <- merge(ct_spec[, .(cluster, code, cell_type, cell_state, marker_list, n_cells, median_transcripts)],
+                  fam_n[, .(cluster, n_significant_FAM = N)], by = "cluster", all.x = TRUE)
+evidence[is.na(n_significant_FAM), n_significant_FAM := 0L]
+best <- tally[rank_list == 1, .(cluster, strongest_list = cell_type, strongest_n_highest = n_highest_here)]
+second <- tally[rank_list == 2, .(cluster, second_list = cell_type, second_n_highest = n_highest_here)]
+n_lists_hit <- tally[n_highest_here >= 2, .(n_lists_with_2plus_highest = .N), by = cluster]
+evidence <- Reduce(function(x, y) merge(x, y, by = "cluster", all.x = TRUE), list(evidence, best, second, n_lists_hit))
+evidence[is.na(n_lists_with_2plus_highest), n_lists_with_2plus_highest := 0L]
+evidence[, named_after_strongest_list := ifelse(marker_list == "", NA, marker_list == strongest_list)]
+setorder(evidence, cluster)
+
+## the reasoning for one cluster, written out from the numbers above
+because_text <- function(k) {
+  e <- evidence[cluster == k]; s <- ct_spec[cluster == k]; t <- tally[cluster == k]
+  head_txt <- sprintf("**Cluster %s** (%s cells%s; %s significant FindAllMarkers genes).", k, fmt(e$n_cells),
+                      if (!is.na(e$median_transcripts)) paste0(", median ", fmt(e$median_transcripts), " transcripts") else "",
+                      fmt(e$n_significant_FAM))
+  ln <- function(r) sprintf("%s: %d of %d markers expressed, %d highest in %s%s", r$cell_type, r$n_expressed, r$n_on_panel,
+                            r$n_highest_here, k, if (nzchar(r$top_genes)) paste0(" (", r$top_genes, ")") else "")
+  if (s$marker_list != "") {
+    r1 <- t[cell_type == s$marker_list]
+    main <- if (nrow(r1)) ln(r1) else sprintf("%s: no marker passes the threshold here", s$marker_list)
+    oth  <- head(t[cell_type != s$marker_list], 2)
+    oth_txt <- if (nrow(oth)) paste0(" Next lists: ", paste(vapply(seq_len(nrow(oth)), function(i) ln(oth[i]), ""), collapse = "; "), ".") else ""
+    flag <- if (isFALSE(e$named_after_strongest_list))
+      sprintf(" *The list with most list-specific markers highest here is %s; the name follows %s for the reason given next.*",
+              e$strongest_list, s$marker_list) else ""
+    paste0(head_txt, " ", main, ".", oth_txt, flag, " **Therefore: ", s$cell_type, " (", s$code, "), ", s$cell_state,
+           "**, because ", s$basis, ".")
+  } else {
+    lists <- t[n_highest_here >= 1, cell_type]
+    paste0(head_txt, " Markers highest here come from ", length(lists), " lists (", paste(head(lists, 8), collapse = ", "),
+           if (length(lists) > 8) ", ..." else "", ") without one dominating. **Therefore: ", s$cell_type, " (", s$code, "), ",
+           s$cell_state, "**: ", s$basis, ".")
+  }
+}
+```
+
+**Every canonical marker expressed in each cluster** (cluster letters; one tab per cluster; markers grouped by list, highest first within each list):
+
+```{r}
+#| label: ct-reading-plots
+#| echo: false
+#| results: asis
+rd <- file.path(ct_dir, "labelled_by_cluster", "00_reading_each_cluster")
+items <- setNames(file.path(rd, paste0("cluster_", lv_abc, ".tiff")), paste("Cluster", lv_abc))
+tabs(items, 4, "ct_reading")
+```
+
+**The counts per cluster.** For each cluster, the list with the most list-specific markers highest in it, and the next list:
+
+```{r}
+#| label: ct-evidence-table
+#| echo: false
+evidence[, .(cluster, cells = n_cells, `FindAllMarkers genes` = n_significant_FAM,
+             `strongest list` = strongest_list, `highest here` = strongest_n_highest,
+             `next list` = second_list, `highest here (next)` = second_n_highest,
+             `lists with >= 2 markers highest here` = n_lists_with_2plus_highest,
+             `named after` = ifelse(marker_list == "", "-", marker_list))]
+```
+
+**From the evidence to the name, cluster by cluster.** Each paragraph gives the cluster's size, then the counts of the list that names it and of the next lists, with the markers that are highest in the cluster, and then the name and the genes it rests on.
+
+```{r}
+#| label: ct-reasoning
+#| echo: false
+#| results: asis
+for (k in ct_spec$cluster) cat("- ", because_text(k), "\n", sep = "")
+cat("\n")
+```
+
+**How the decisions were made.** A cluster is named after a cell type when that list's markers are both the most numerous and the most specific in it, with large, red dots. Two clusters of the same cell type are told apart by the markers that are highest in one and not the other, and by their unique genes: for example SMC1 and SMC2, or the two plasma-cell clusters, which differ in their immunoglobulin light chain. A cluster whose highest markers are scattered over several unrelated lists, with few or no significant FindAllMarkers genes, is not given a cell type. It is called *low-quality* when it is also small, and *unresolved* when it is large but has no dominant list. These clusters are kept, not removed, so that their cells can be checked on the tissue maps below.
+
+### Step 3: the unique genes of each cluster (FindAllMarkers)
+
+The FindAllMarkers test is described above (*Marker genes of each cluster*): each cluster is compared with all other cells with a Wilcoxon rank-sum test on log-normalised expression, keeping genes higher in the cluster (`only.pos`) with log2 fold change ≥ 0.25, detection ≥ 5% (`min.pct = 0.05`) and Bonferroni-adjusted p < 0.05. Its result is `FindAllMarkers_significant.csv`. The unique genes are then selected from that file in four steps:
+
+1. take the significant genes of each cluster (`FindAllMarkers_significant.csv`);
+2. rank them within the cluster by **`pct.1`**, the share of the cluster's cells in which the gene is detected (ties broken by `avg_log2FC`);
+3. keep the **top `r top_n_unique`** genes of each cluster;
+4. a gene is **unique** to a cluster when it is among that cluster's top `r top_n_unique` and among the top `r top_n_unique` of **no other cluster**.
+
+Ranking by `pct.1` puts first the genes that most of the cluster's cells detect, which are the genes least affected by the low detection of single CosMx cells. The dot plots below show the first `r n_unique_plot` unique genes of each cluster, in this order.
+
+```{r}
+#| label: ct-unique
+## C. unique genes from FindAllMarkers (Python run, test as Seurat::FindAllMarkers(only.pos = TRUE)):
+##    1. FindAllMarkers_significant.csv = genes with p_val_adj < 0.05 and avg_log2FC >= 0.25 in a cluster vs all other cells
+##    2. within each cluster, the genes are ranked by pct.1 (fraction of the cluster's cells detecting the gene),
+##       ties broken by avg_log2FC
+##    3. the top N of each cluster are kept (top_n_unique)
+##    4. a gene is unique to a cluster when it is in that cluster's top N and in no other cluster's top N
+fam <- fread(file.path(n_dir, "05_findallmarkers", "FindAllMarkers_significant.csv"))
+fam[, cluster := as.character(cluster)]
+setorderv(fam, c("cluster", "pct.1", "avg_log2FC"), c(1, -1, -1))
+fam[, rank_pct1 := seq_len(.N), by = cluster]                      # 1 = detected in the largest share of the cluster's cells
+top_fam <- fam[rank_pct1 <= top_n_unique]
+top_fam[, n_clusters_in_top := uniqueN(cluster), by = gene]
+uniq <- top_fam[n_clusters_in_top == 1]                            # in this cluster's top N only
+uniq[, rank_unique := seq_len(.N), by = cluster]
+unique_counts <- merge(data.table(cluster = lv_abc), uniq[, .(unique_genes = .N), by = cluster], by = "cluster", all.x = TRUE)
+unique_counts[is.na(unique_genes), unique_genes := 0L]
+unique_counts <- merge(unique_counts, fam_n[, .(cluster, significant_genes = N)], by = "cluster", all.x = TRUE)
+unique_counts[is.na(significant_genes), significant_genes := 0L]
+setcolorder(unique_counts, c("cluster", "significant_genes", "unique_genes"))
+## genes plotted: the first n_unique_plot unique genes by pct.1 (the lncRNA probes get their own block)
+uniq_plot <- uniq[!gene %in% lnc_genes][, .SD[seq_len(min(.N, n_unique_plot))], by = cluster]
+## the lncRNA probes are plotted, all of them side by side, for every cluster in which at least one of them is a significant
+## FindAllMarkers gene (whether or not it is among the cluster's unique genes)
+lnc_sig      <- fam[gene %in% lnc_genes, .(gene, cluster)]
+lnc_clusters <- intersect(lv_abc, unique(lnc_sig$cluster))       # clusters with at least one lncRNA probe significant
+```
+
+**Result: significant and unique genes per cluster** (top `r top_n_unique` by `pct.1`):
+
+```{r}
+#| label: ct-unique-counts
+#| echo: false
+unique_counts
+```
+
+**How to read it.** `significant_genes` is the length of the cluster's FindAllMarkers list, `unique_genes` the number of those genes that no other cluster has in its top `r top_n_unique`. A cluster with no significant gene has no unique gene either.
+
+### Table 1: the genes of each cluster
+
+```{r}
+#| label: ct-table1
+#| code-fold: true
+#| code-summary: "R code: Table 1"
+## D. Table 1: the genes of each cluster. plot_genes() gives the genes of each cluster's dot plot, and Table 1 is written from it,
+##    so the plots show exactly the genes of Table 1 (columns 2, 4 and 5).
+none_fam <- "none (no gene significant uniquely in this cluster)"
+canon_of <- function(k) {                                          # canonical markers of the naming list that pass z_min and pct_min
+  ml <- ct_spec[cluster == k, marker_list]
+  if (ml == "") return(character(0))
+  sel[cluster == k & cell_type == ml, gene]                        # highest to lowest expression
+}
+plot_genes <- function(k) {
+  ml <- ct_spec[cluster == k, marker_list]
+  cg <- canon_of(k); c_note <- ""
+  if (!length(cg) && ml != "") {                                   # no marker of the naming list passes: its highest markers here
+    cg <- head(dv[cluster == k & cell_type == ml & z > 0][order(-z, -pct), unique(gene)], 10)
+    if (length(cg)) c_note <- "below threshold"
+  }
+  if (!length(cg) && ml == "") {                                   # no naming list: the markers of any list that are highest here
+    cg <- head(unique(sel[cluster == k & highest_here == TRUE][order(-z, -pct), gene]), 10)
+    if (length(cg)) c_note <- "any list"
+  }
+  ug <- uniq_plot[cluster == k, gene]; u_note <- ""
+  if (!length(ug)) {                                               # no unique gene: the cluster's first FindAllMarkers genes by pct.1
+    ug <- head(fam[cluster == k & !gene %in% lnc_genes, gene], n_unique_plot)
+    if (length(ug)) u_note <- "shared"
+  }
+  list(canonical = cg, c_note = c_note, unique = ug, u_note = u_note,
+       lnc = if (k %in% lnc_clusters) lnc_genes else character(0),
+       lnc_sig = intersect(lnc_genes, lnc_sig[cluster == k, gene]))
+}
+pg_all <- setNames(lapply(lv_abc, plot_genes), lv_abc)
+table1 <- rbindlist(lapply(lv_abc, function(k) {
+  p <- pg_all[[k]]; ml <- ct_spec[cluster == k, marker_list]; ug_all <- uniq[cluster == k, gene]
+  c_txt <- if (!length(p$canonical)) "none (no canonical marker is expressed in this cluster)" else switch(p$c_note,
+    "below threshold" = paste0(paste(p$canonical, collapse = ", "), " (no ", ml, " marker passes z >= ", z_min, " and >= ", pct_min,
+                               "% here; its markers with the highest z here are shown)"),
+    "any list"        = paste0(paste(p$canonical, collapse = ", "), " (no list names this cluster; the markers of any list that are highest here are shown)"),
+    paste(p$canonical, collapse = ", "))
+  u_txt <- if (!length(p$unique)) "none (no significant FindAllMarkers gene)" else if (p$u_note == "shared")
+    paste0(paste(p$unique, collapse = ", "), " (no unique gene; the cluster's first FindAllMarkers genes by pct.1, also in other clusters' top ",
+           top_n_unique, ", are shown)") else paste(p$unique, collapse = ", ")
+  l_txt <- if (!length(p$lnc)) "none (no lncRNA probe is significant in this cluster)" else
+    paste0(paste(p$lnc, collapse = ", "), " (significant here: ", paste(p$lnc_sig, collapse = ", "), ")")
+  data.table(Cluster = k,
+             `Selected Canonical markers in each cluster from predefined list of canonical markers for plotting` = c_txt,
+             `Specifically expressed genes in each cluster among the top-N genes, ranked pct.1 (FindAllMarkers)` =
+               if (length(ug_all)) paste(ug_all, collapse = ", ") else none_fam,
+             `Selected Specifically expressed genes in each cluster among the top-N genes, ranked pct.1 (FindAllMarkers) for plotting (top 20)` = u_txt,
+             `lncRNA probes plotted` = l_txt)
+}))
+setnames(table1, 3:4, sub("top-N", paste0("top-", top_n_unique), names(table1)[3:4]))
+```
+
+```{r}
+#| label: ct-table1-show
+#| echo: false
+#| results: asis
+cat('<div style="font-size: 0.8em;">\n\n')
+print(knitr::kable(table1, format = "pipe"))
+cat("\n\n</div>\n\n")
+```
+
+**How to read it.** The second column lists the canonical markers of the list that names the cluster that pass the rule of Step 1 (z ≥ `r z_min` and ≥ `r pct_min`% of the cluster's cells), highest first. The third column lists all the unique genes of the cluster, ranked by `pct.1`. The fourth gives the first `r n_unique_plot` of them. The fifth lists the lncRNA probes, with those significant in the cluster. Columns 2, 4 and 5 are exactly the genes of the cluster's dot plot. A note in brackets says when a column holds another choice because the rule found nothing: the naming list's highest markers below the threshold, the markers of any list when no list names the cluster, or the cluster's first FindAllMarkers genes when it has no unique gene.
+
+### Table 2: the cell type and cell state of each cluster
+
+```{r}
+#| label: ct-table2
+#| code-fold: true
+#| code-summary: "R code: Table 2"
+table2 <- ct_spec[order(cluster), .(Cluster = cluster, `Cell type (full)` = cell_type, `Cell type (code)` = code, `Cell State` = cell_state,
+                                    `Cell state (matched)` = matched_state)]   # matched: the same name in Control, TAA and AAA = the same state (used by the DE)
+```
+
+```{r}
+#| label: ct-table2-show
+#| echo: false
+#| results: asis
+print(knitr::kable(table2, format = "pipe"))
+cat("\n\n")
+```
+
+The code (for example Smooth muscle cells 1) labels the plots by cell type; the cell state (for example Contractile SMCs) labels them by cell state. The column *Cell state (matched)* is the name under which a cluster is compared with Control and TAA in the differential expression; the low-quality clusters are not compared.
+
+### Check: each name against its own evidence
+
+```{r}
+#| label: ct-name-check
+#| code-fold: true
+#| code-summary: "R code: each name against its evidence"
+## each name against its own evidence: the list that names a cluster should be the list with the most list-specific markers
+## highest in it, and at least one of its markers should pass z_min and pct_min there. A cluster that fails is not wrong by
+## itself (two states of one cell type share their list; a low-quality cluster has none), but its basis must say why.
+name_check <- rbindlist(lapply(ct_spec$cluster, function(k) {
+  s <- ct_spec[cluster == k]; e <- evidence[cluster == k]; r <- tally[cluster == k & cell_type == s$marker_list]
+  status <- if (s$marker_list == "") "no list names this cluster" else if (!nrow(r))
+    "CHECK: no marker of the naming list passes the threshold here" else if (r$n_highest_here == 0)
+    "CHECK: none of the naming list's markers is highest in this cluster" else if (r$rank_list > 1)
+    paste0("CHECK: the naming list ranks ", r$rank_list, " here; ", e$strongest_list, " ranks first") else "OK"
+  data.table(cluster = k, code = s$code, cell_state = s$cell_state, named_after = ifelse(s$marker_list == "", "-", s$marker_list),
+             markers_passing = if (nrow(r)) r$n_expressed else 0L, highest_here = if (nrow(r)) r$n_highest_here else 0L,
+             strongest_list = e$strongest_list, status = status)
+}))
+```
+
+The list that names a cluster should be the list with the most list-specific markers highest in that cluster, with at least one marker above the threshold. *OK* means the name follows the strongest list. *CHECK* does not mean the name is wrong (two states of one cell type share their list, and a state can be named by its unique genes), but the cluster's reasoning (*From the evidence to the name*, above) must say why.
+
+```{r}
+#| label: ct-name-check-show
+#| echo: false
+#| results: asis
+nc <- name_check[status != "OK"]
+cat('::: {.callout-', if (nrow(nc)) 'warning' else 'note', ' title="', if (nrow(nc)) paste(nrow(nc), "name(s) to check") else "Every name follows its strongest list", '"}\n\n', sep = "")
+print(knitr::kable(name_check, format = "pipe")); cat("\n\n")
+va_f <- file.path(ct_dir, "checks", "values_agreement_python_vs_R.csv")
+if (file.exists(va_f)) {
+  va <- fread(va_f, colClasses = c(cluster = "character", best_matching_column = "character"))
+  if (all(va$agrees)) cat("The values that select the markers (the run's dot-plot values) and the values that draw the plots (mean log expression per cluster) agree for every cluster: for each cluster, the column that matches it best is its own (median correlation ", round(median(va$cor_same_cluster, na.rm = TRUE), 2), ").\n\n", sep = "") else
+    cat("**The dot-plot values and the mean log expression per cluster disagree for cluster(s) ", paste(va[agrees == FALSE, cluster], collapse = ", "), ".** The cluster letters of the two files do not match, so the names above may not belong to the clusters of this run: check `checks/values_agreement_python_vs_R.csv` before using them.\n\n", sep = "")
+}
+cat(":::\n\n")
+```
+
+### The names of the AAA clusters, and how they are compared with Control and TAA
+
+Control, TAA and AAA were clustered and named **separately**. Each AAA cluster keeps its own name in the plots, and carries a **matched state**, the name under which it is compared with the clusters of Control and TAA in the differential expression. The names belong to the clusters of the run `Results/N14`: every cluster is checked by its letter **and its number of cells**, so a name cannot go to another cluster.
+
+| Cluster | Cells | Cell type (code) | Cell state | Matched state (DE) |
+|---|---|---|---|---|
+| i | 280 | Smooth muscle cells 1 | Contractile SMCs | Contractile SMCs (Control: canonical contractile SMCs) |
+| l | 1,962 | Smooth muscle cells 2 | Synthetic SMCs | Synthetic SMCs (Control: activated remodeling SMCs) |
+| e | 411 | Pericytes 1 | Transitional mural cells | AAA only |
+| k | 5,229 | Pericytes 2 | Pericytes | AAA only |
+| a | 377 | Fibroblasts 1 | Matrix fibroblasts | AAA only |
+| b | 645 | Fibroblasts 2 | Adventitial fibroblasts | Adventitial fibroblasts (Control: adventitial-like fibroblasts) |
+| d | 4,919 | Stromal cells | Mesenchymal stromal cells | AAA only |
+| m | 277 | Endothelial cells | Microvascular ECs | Microvascular ECs |
+| c | 7,705 | Macrophages | Inflammatory macrophages | Inflammatory macrophages |
+| j | 258 | Myeloid cells | Tissue-resident macrophages | Tissue-resident macrophages |
+| g | 351 | Lymphocytes | Naive/memory lymphocytes | T and B lymphocytes (T and B cells share this cluster) |
+| n | 2,455 | Plasma cells | Plasma cells | Plasma cells |
+| f | 2,828 | Low-quality cells 1 | Low-quality cells 1 | not compared |
+| h | 3,750 | Low-quality cells 2 | Low-quality cells 2 | not compared |
+
+The *Myeloid cells* (j) are tissue-resident macrophages with dendritic-cell genes raised; for the comparison of whole cell types they are counted with the macrophages.
+
+### The clusters labelled by cell type and by cell state
+
+The plots below are made by the R script (its cell-typing part) in `Celltyping_Results/`, from the coordinates and expression values of the run. Each plot is shown first labelled by **cell type (code)**, then labelled by **cell state**. In the "All clusters" maps of the flightpath and of the log-likelihood UMAP, each cluster's name is in a box at its centre, and the legend gives every name with its number of cells; the tissue maps have the names in the legend only.
+
+```{r}
+#| label: ct-maps
+#| echo: false
+#| results: asis
+vers <- c("Labelled by cell type (code)" = "labelled_by_cell_type", "Labelled by cell state" = "labelled_by_cell_state")
+views_ct <- c("Flightpath" = "01_flightpath|Flightpath", "UMAP of InSituType log-likelihoods" = "03_UMAP_InSituType_logliks|UMAP_InSituType_logliks",
+              "Tissue (x-y)" = "02_xy|Tissue_xy")
+cat("::: {.panel-tabset}\n\n")
+for (vw in names(views_ct)) {
+  sd <- strsplit(views_ct[[vw]], "|", fixed = TRUE)[[1]]
+  cat("#### ", vw, "\n\n", sep = "")
+  cat("::: {.panel-tabset}\n\n")
+  for (vn in names(vers)) {
+    cat("##### ", vn, "\n\n", sep = "")
+    tabs(c("All clusters" = file.path(ct_dir, vers[[vn]], sd[1], paste0("A_all_clusters_", sd[2], ".tiff")),
+           "One panel per cluster" = file.path(ct_dir, vers[[vn]], sd[1], paste0("B_grid_", sd[2], ".tiff"))), 6,
+         paste0("ct_", vers[[vn]], "_", sd[2]))
+  }
+  cat(":::\n\n")
+}
+cat(":::\n\n")
+```
+
+**How to read them.** On the tissue maps, smooth muscle cells should fill the media, fibroblasts and most immune cells the adventitia, and endothelial cells should line the lumen and small vessels. The flightpath places each cluster by the similarity of its profile, so clusters of one lineage (the two SMC clusters, the two macrophage clusters, the two plasma-cell clusters) should sit close together. A low-quality or unresolved cluster that is spread evenly over the tissue and sits between many clusters on the flightpath is what such a call predicts.
+
+**Each tissue section on its own**, labelled by cell type (code) and then by cell state:
+
+```{r}
+#| label: ct-sections
+#| echo: false
+#| results: asis
+cat("::: {.panel-tabset}\n\n")
+for (vn in names(vers)) {
+  cat("#### ", vn, "\n\n", sep = "")
+  f <- sort(list.files(file.path(ct_dir, vers[[vn]], "02_xy", "per_section"), "\\.tiff$", full.names = TRUE))
+  if (length(f)) tabs(setNames(f, sub("^xy_section_", "", sub("\\.tiff$", "", basename(f)))), 5, paste0("ct_", vers[[vn]], "_sections"))
+  else cat("*(no per-section maps found)*\n\n")
+}
+cat(":::\n\n")
+```
+
+### Heatmaps of the genes of every cluster
+
+Each row is a gene and each column a cluster, named by its code or its cell state. The colour is the gene's mean log-normalised expression in the cluster, scaled across clusters (z-score per gene, red = high). The first heatmap shows the canonical markers of each cluster (Table 1, column 2), cluster after cluster. The second adds the FindAllMarkers genes of each cluster below them (Table 1, column 4). A gene is shown once, in the first block where it appears.
+
+```{r}
+#| label: ct-heatmaps
+#| echo: false
+#| results: asis
+cat("::: {.panel-tabset}\n\n")
+hms <- c("Canonical markers only" = "Heatmap_all_clusters_canonical_only",
+         "Canonical markers, then unique genes" = "Heatmap_all_clusters_canonical_then_unique")
+img_or_note <- function(f, sub) if (file.exists(f)) md_img(f, sub) else
+  "*(not drawn: no cluster of this run is named after a canonical list, so there is no canonical gene to show)*"
+for (h in names(hms)) {
+  hm <- hms[[h]]
+  cat("#### ", h, "\n\n", sep = "")
+  cat("::: {.panel-tabset}\n\n")
+  for (vn in names(vers))
+    cat("##### ", vn, "\n\n", img_or_note(file.path(ct_dir, vers[[vn]], "06_heatmaps", "all_clusters", paste0(hm, ".tiff")),
+                                      paste0("ct_heat_", vers[[vn]])), "\n\n", sep = "")
+  cat(":::\n\n")
+}
+cat(":::\n\n")
+```
+
+**How to read them.** A well-named cluster shows a red diagonal block: its own genes are red in its own column and blue or white in the others. Genes red in two neighbouring columns, such as some smooth muscle genes in SMC1 and SMC2, are shared by two states of one cell type.
+
+### Dot plots of each cluster: canonical markers, unique genes and lncRNAs
+
+One dot plot per cluster, for **every** cluster. Its genes are exactly those of Table 1 for that cluster, in boxes from left to right:
+
+- **Canonical markers**: Table 1, column 2, highest first;
+- **FindAllMarkers unique genes**: Table 1, column 4, the first `r n_unique_plot` unique genes of the cluster by `pct.1`;
+- **lncRNA probes**: Table 1, column 5, all `r length(lnc_genes)` probes (`r paste(lnc_genes, collapse = ", ")`) side by side, for every cluster in which at least one of them is a significant FindAllMarkers gene.
+
+A box is never left out without a note. When no marker of the naming list passes the threshold in a cluster, the list's markers with the highest z there are shown, in a box named *Canonical markers (below threshold)*. When no list names the cluster, the markers of any list that are highest in it are shown (*Canonical markers (any list)*). When a cluster has no unique gene, its first FindAllMarkers genes by `pct.1` are shown (*FindAllMarkers genes (shared)*). A gene that is both canonical and unique is shown in both boxes.
+
+Every cluster is a row of every plot, so that each gene can be compared across all clusters. The dot size reaches its maximum at the cap; the plots are shown at caps of 10, 12, 15 and 18%. The width and height of each image are computed from its number of genes, its longest row name and its legend, so no gene, box name or legend is cut off.
+
+```{r}
+#| label: ct-plots-version
+#| echo: false
+#| results: asis
+if (!file.exists(file.path(ct_dir, "checks", "plot_layout_version.txt")))
+  cat("::: {.callout-warning title=\"These plots were made by an older version of the script\"}\n",
+      "`Celltyping_Results/` does not hold `checks/plot_layout_version.txt`, so its dot plots were drawn by an earlier version of ",
+      "the R script (one dashed line between blocks, and no plot for a cluster without genes). Run the cell-typing part of the R script ",
+      "again, then render this page.\n:::\n\n", sep = "")
+```
+
+```{r}
+#| label: ct-dotplots
+#| echo: false
+#| results: asis
+cat("::: {.panel-tabset}\n\n")
+for (vn in names(vers)) {
+  cat("#### ", vn, "\n\n", sep = "")
+  cat("::: {.panel-tabset}\n\n")
+  for (cap in caps_ct) {
+    cat("##### Cap ", cap, "%\n\n", sep = "")
+    f <- sort(list.files(file.path(ct_dir, vers[[vn]], paste0("dotplot_", cap, "%"), "01_per_cluster"), "\\.tiff$", full.names = TRUE))
+    if (length(f)) tabs(setNames(f, gsub("_", " ", sub("^[0-9]+_", "", sub("\\.tiff$", "", basename(f))))), 6,
+                        paste0("ct_", vers[[vn]], "_dot", cap)) else cat("*(no dot plots found)*\n\n")
+  }
+  cat(":::\n\n")
+}
+cat(":::\n\n")
+```
+
+**How to read them.** The cluster named in the title should carry the reddest and largest dots across its canonical box, and its unique genes should be red in its own row only. Where a canonical gene is also red in another cluster of the same cell type, the two clusters are states of one cell type, and their unique genes show what separates them.
+
+### All clusters in one dot plot
+
+The same genes, all clusters in one plot: first the canonical markers of every cluster (one box per cluster); then the canonical markers, followed by the FindAllMarkers genes of every cluster (one box per cluster) and the lncRNA probes. A gene is shown once, in the first box where it appears.
+
+```{r}
+#| label: ct-dotplots-all
+#| echo: false
+#| results: asis
+cat("::: {.panel-tabset}\n\n")
+for (vn in names(vers)) {
+  cat("#### ", vn, "\n\n", sep = "")
+  cat("::: {.panel-tabset}\n\n")
+  for (cap in caps_ct) {
+    dd <- file.path(ct_dir, vers[[vn]], paste0("dotplot_", cap, "%"))
+    cat("##### Cap ", cap, "%\n\n", sep = "")
+    all_f <- c("All canonical only" = file.path(dd, "03_all_canonical_only.tiff"),
+               "All canonical, then all unique" = file.path(dd, "04_all_canonical_then_all_unique.tiff"))
+    if (!file.exists(all_f[1])) cat("*The plot of canonical markers only is not drawn: no cluster of this run is named after a canonical list.*\n\n")
+    all_f <- all_f[file.exists(all_f)]
+    if (length(all_f)) tabs(all_f, 6, paste0("ct_", vers[[vn]], "_all", cap)) else cat("*(no dot plots found)*\n\n")
+  }
+  cat(":::\n\n")
+}
+cat(":::\n\n")
+```
+
+**How to read them.** Down the plot, each cluster should be red in its own block of genes and not in the blocks of the other clusters. These plots are wide: open the image in a new tab to read the gene names.
+
+
+## Summary
+
+```{r}
+#| label: summary
+#| echo: false
+#| results: asis
+cat(sprintf(paste0("The %s run clustered **%s cells** of the QC-filtered object (`%s`), using all %s panel genes. ",
+                   "Candidate numbers of clusters (%s) were compared, each a possible number of cell populations in the tissue. %s ",
+                   "Cluster sizes range from %s to %s cells. ",
+                   "Each cluster is named from its unique marker genes, the dot plots of the 17 cell types and its location in the tissue."),
+            study, fmt(as.integer(par_v("n_cells"))), qc_tag, fmt(as.integer(par_v("n_genes"))), gsub(",", ", ", par_v("n_candidates")),
+            n_story(short = TRUE), fmt(min(key$n_cells)), fmt(max(key$n_cells))))
+```
+
+```{r}
+#| label: summary-celltyping
+#| echo: false
+#| results: asis
+not_typed <- c("Low-quality cells", "Unresolved cells")
+named <- ct_spec[!cell_type %in% not_typed]
+by_ct <- named[, .(txt = sprintf("%s (%s %s: %s)", cell_type[1], if (.N > 1) "clusters" else "cluster",
+                                 if (.N > 2) paste0(paste(head(cluster, -1), collapse = ", "), " and ", tail(cluster, 1)) else paste(cluster, collapse = " and "),
+                                 paste(sprintf("%s, %s", cell_state, code), collapse = "; ")),
+                   n = sum(n_cells)), by = cell_type]
+rest <- ct_spec[cell_type %in% not_typed]
+pct_named <- round(100 * sum(named$n_cells) / sum(ct_spec$n_cells), 1)
+cat(sprintf(paste0("**Cell typing.** Each cluster was read with the canonical markers of the 17 cell types (a marker counts when its ",
+                   "dot is red, z >= %s, and detected in >= %s%% of the cluster's cells) and with its unique FindAllMarkers genes ",
+                   "(the genes of its top %d by pct.1 found in no other cluster's top %d). Of the %d clusters, %d %s named as **%d %s**: %s. ",
+                   "%s %s%% of the cells. "),
+            z_min, pct_min, top_n_unique, top_n_unique, nrow(ct_spec), nrow(named), if (nrow(named) == 1) "was" else "were", nrow(by_ct), if (nrow(by_ct) == 1) "cell type" else "cell types", paste(by_ct$txt, collapse = "; "), if (nrow(named) == 1) "It holds" else "Together they hold", pct_named))
+one <- nrow(rest) == 1
+if (nrow(rest)) cat(sprintf(paste0("%d %s not given a cell type, because %s highest markers came from several unrelated lists ",
+                                   "with none dominating (Step 2): %s. %s %s%% of the cells and %s kept for checking on the tissue maps. "),
+                            nrow(rest), if (one) "cluster was" else "clusters were", if (one) "its" else "their",
+                            paste(sprintf("cluster %s (%s, %s cells)", rest$cluster, rest$code, fmt(rest$n_cells)), collapse = ", "),
+                            if (one) "It holds" else "They hold", round(100 * sum(rest$n_cells) / sum(ct_spec$n_cells), 1), if (one) "is" else "are"))
+cat("The names, the genes they rest on and every plot are in `Celltyping_Results/` and in the workbook `",
+    paste0("Final_celltyping_", run_name, ".xlsx"), "`.\n\n", sep = "")
+```
+
+
+## Settings and files
+
+### Folders
+
+```
+<script folder>/                               /Users/maryamuhabilausman/Desktop/Cosmx_analysis/Unsupervised_clustering_latest/terminal
+└── unsupervised_insitutype_AAA_200counts_allgenes.py   the clustering (Python), started by the R script
+
+<results folder>/                              <qc_counts_dir>/QC03_04_05_06_07_08_09_200counts/InSituType_unsupervised_allgenes
+├── RUN_INPUT.txt, RUN_COMPLETE.txt, run_log.txt   the input used, completion mark and log (written by the R script)
+├── _export_from_rds/AAA/                counts, metadata, marker lists written by Rscript from the .RDS
+├── genes_used_for_clustering.csv              every panel gene with its mean count and level over background
+├── background_per_section.csv, background_fit_per_section.png
+├── cohorts.csv                                cohort of every cell
+├── 00_choose_n_evidence/                      fits of every candidate n, evidence_per_n.csv, evidence_plot.png, chosen_n_report.txt
+└── N<n>/                                      one folder per number of clusters made (the chosen n, plus any --extra-n)
+    ├── insitutype_unsup_results.pkl           the clustering itself (cluster, probabilities, log-likelihoods, profiles)
+    ├── cells_cluster.csv                      every cell: section, x-y, cluster, posterior probability
+    ├── cluster_key_and_counts.csv, cluster_summary.xlsx, cluster_counts_per_section.csv, parameters.csv
+    ├── 01_flightpath/  02_xy/                maps
+    ├── 04_profiles_heatmaps/                  cluster profiles
+    ├── 05_findallmarkers/                     marker genes (see the table above)
+    ├── 06_heatmaps/                           z-score tables of the marker genes (used by the R script)
+    ├── dotplot_5% ... dotplot_18%/            dot plots of the 17 cell types and of the unique genes
+    ├── 08_cluster_location/                   the maps of each view (all clusters, grid, one map per cluster)
+    ├── UMAP_InSituType_logliks_coords.csv  log-likelihood UMAP coordinates
+    └── 09_R_simplified_heatmaps_and_tables/   written by the R script (replaced at every run) and by this page
+```
+
+The cell typing (the last part of the R script) writes to its own folder in the results folder, which is emptied at every run (`00_cache` is kept):
+
+```
+<results folder>/Celltyping_Results/
+├── 00_cache/flightpath_cell_coords_from_run.csv     flightpath position of every cell (the run's own layout, seed 42)
+├── Final_celltyping_AAA_QC03_04_05_06_07_08_09_200counts.xlsx   the workbook (sheets listed below)
+├── Final_table.csv                                  Table 2 and Table 1 side by side
+├── Table1_markers_per_cluster.csv, Table2_cell_types.csv
+├── label_check_canonical_reddest.csv                each naming marker: its z, % and the cluster where it is reddest
+├── checks/naming_evidence_per_cluster.csv           the counts behind every name
+├── labelled_by_cluster/00_reading_each_cluster/     Step 2: every canonical marker expressed in a cluster, one plot per cluster
+├── labelled_by_cell_type/                           every plot labelled by cell type (code)
+│   ├── 01_flightpath/  02_xy/ (+ per_section/)  03_UMAP_InSituType_logliks/     A_all_clusters_*.tiff, B_grid_*.tiff
+│   ├── 06_heatmaps/all_clusters/                    Heatmap_all_clusters_canonical_only.tiff, ..._canonical_then_unique.tiff
+│   ├── dotplot_10%/ dotplot_12%/ dotplot_15%/ dotplot_18%/
+│   │   ├── 01_per_cluster/NN_<label>.tiff           canonical genes expressed | findallmarkers unique genes | lncRNAs
+│   │   ├── 03_all_canonical_only.tiff
+│   │   └── 04_all_canonical_then_all_unique.tiff
+│   └── cluster_colours_used.csv, cells_labelled.csv
+└── labelled_by_cell_state/                          the same, labelled by cell state
+```
+
+`<qc_counts_dir>` is `paths: qc_counts_dir` in `config_AAA.yaml`, the folder the Quality control page writes to. The input object, `seurat_QC_filtered_removed_QC03_04_05_06_07_08_09_200counts.RDS`, sits in `<qc_counts_dir>/QC03_04_05_06_07_08_09_200counts/`.
+
+### How the clustering was run
+
+1. Run the Quality control page (or its R script) so that `seurat_QC_filtered_removed_QC03_04_05_06_07_08_09_200counts.RDS` exists.
+2. Run the R script **`AAA_Script4_Unsupervised_InSituType.R`** in RStudio (`source("AAA_Script4_Unsupervised_InSituType.R", echo = TRUE)`). It:
+   - checks the input object and finds a Python that has the packages the clustering needs;
+   - starts `unsupervised_insitutype_AAA_200counts_allgenes.py` with `--input AAA=<input object>` and `--output <results folder>`, and writes its messages to `run_log.txt`;
+   - **replaces** earlier results: if the results folder was made from another input object (or from an older version of it), it is emptied first, so no plot or table of an earlier run can remain. If it was made from the same input and the run finished, the clustering is not run again (set `force_rerun <- TRUE` to run it again anyway). If a run was interrupted, starting the R script again resumes it;
+   - then makes every table and plot of this page in `09_R_simplified_heatmaps_and_tables/`, which it empties first.
+   - finally names the clusters (cell typing). It reads the canonical markers expressed in each cluster from the run's dot-plot values, counts them list by list, selects the unique FindAllMarkers genes (top `top_n_unique` by `pct.1`), writes Table 1 and Table 2, draws every map, heatmap and dot plot labelled by cell type (code) and by cell state, and saves the workbook, all in `Celltyping_Results/`. The names themselves are written in `ct_spec` at the top of the cell-typing part of the script; when the clustering changes (another QC threshold, another input object), `ct_spec` must be written again from the new evidence, and the script stops if its clusters do not match those of the run.
+3. Render this page.
+
+The same clustering can be started in the Terminal with:
+
+```bash
+python "/Users/maryamuhabilausman/Desktop/Cosmx_analysis/Unsupervised_clustering_latest/terminal/unsupervised_insitutype_AAA_200counts_allgenes.py" --input AAA=<input object> --output <results folder>
+```
+
+Options can be listed with `--help`. For example, `--n-override 16` skips the choice of *n* and uses 16 clusters, and `--extra-n 14,18` also makes full outputs for 14 and 18 clusters.
+
+### Settings of the run
+
+These are the settings at the top of `unsupervised_insitutype_AAA_200counts_allgenes.py`. `DATASETS` and `OUTPUT_DIR` are not used here: the R script gives the input object and the results folder with `--input` and `--output`.
+
+<details>
+<summary>Python code: settings at the top of unsupervised_insitutype_AAA_200counts_allgenes.py</summary>
+
+```python
+DATASETS = [
+    ("AAA", "/Users/maryamuhabilausman/Desktop/Cosmx_/AAA/QC03_04_05_06_07_08_09_200counts/QC03_04_05_06_07_08_09_200counts.RDS"),
+]
+OUTPUT_DIR = "/Users/maryamuhabilausman/Desktop/Cosmx_/AAA/QC03_04_05_06_07_08_09_200counts/Results"
+CANONICAL_MARKERS_FILE = ("/Users/maryamuhabilausman/Desktop/Cosmx_analysis/Scripts_Canonical_17celltypes_Nov_2026/"
+                          "canonical_markers_control.R")
+GENE_ALIASES = {"TUSC5": "TRARG1"}          # old symbol -> panel symbol (used only if the old one is not on the panel)
+RUN_LABEL = "AAA 200counts (QC03_04_05_06_07_08_09_200counts)"   # text in plot titles
+
+N_CANDIDATES = [14, 15, 16, 17, 18, 20, 22, 24]     # ascending; 2 fits each
+
+EVID_TRAIN_CELLS = 20000
+EVID_TEST_CELLS = 10000
+EVID_SEEDS = [1, 2]
+EVID_MIN_Z = 2.0
+EVID_MIN_ARI = 0.6
+EVID_MIN_DISTINCT = 3
+DISTINCT_FOLD = 2.0
+DISTINCT_MIN_LEVEL = 0.05
+
+RNA_ASSAY = "RNA"
+NEG_ASSAY = "auto"
+X_COL, Y_COL, SECTION_COL = "x_slide_mm", "y_slide_mm", "section_id"
+CTRL_REGEX = r"^(Neg|SystemControl|FalseCode)"
+EXPECTED_N_SECTIONS = 0                     # 0 = no check of the number of sections
+
+USE_COHORTS = True
+COHORT_WITHIN_SECTION = True
+
+FAM_LOGFC, FAM_MIN_PCT, PADJ_MAX = 0.25, 0.05, 0.05
+PAIRWISE_MAX_CELLS = 2000
+UNIQUE_MIN_LOGFC, UNIQUE_MIN_RATIO, TOP_UNIQUE_PLOT = 0.25, 2.0, 15
+
+DOT_CAPS = [5, 7, 10, 12, 15, 18]
+DPI = 300
+SEED = 42
+PAL28 = ["#E6194B", "#3CB44B", "#4363D8", "#F58231", "#911EB4", "#42D4F4", "#F032E6",
+         "#9A6324", "#469990", "#BFEF45", "#800000", "#FFE119", "#000075", "#808000",
+         "#FF8FB1", "#A9A9A9", "#005300", "#009FFF", "#C77CFF", "#FF6F61", "#00FFBE",
+         "#D4A017", "#7F7FFF", "#8B008B", "#2F4F4F", "#E9967A", "#556B2F", "#FF1493"]
+
+# InSituType defaults used by the re-implementation
+IST = dict(size=10, n_starts=10, n_phase1=10000, n_phase2=20000, n_phase3=100000, n_benchmark=10000,
+           iters_phase1=15, iters_phase2=40, iters_phase3=5, pct_change_stop=1e-3)
+```
+
+</details>
+
+
+| Setting | Value | Meaning |
+|---|---|---|
+| `N_CANDIDATES` | see above | Candidate numbers of clusters (two fits each) |
+| `EVID_TRAIN_CELLS`, `EVID_TEST_CELLS` | 20,000, 10,000 | Cells used to fit and to test each candidate |
+| `EVID_SEEDS` | 1, 2 | The two random seeds of each candidate |
+| `EVID_MIN_Z`, `EVID_MIN_ARI`, `EVID_MIN_DISTINCT` | 2, 0.6, 3 | Pass thresholds of the three checks |
+| `DISTINCT_FOLD`, `DISTINCT_MIN_LEVEL` | 2, 0.05 | A "distinct" gene is ≥ 2 × every other cluster and ≥ 0.05 in the profile |
+| `USE_COHORTS`, `COHORT_WITHIN_SECTION` | True, True | Cohorts used; stains ranked within each section |
+| `FAM_LOGFC`, `FAM_MIN_PCT`, `PADJ_MAX` | 0.25, 0.05, 0.05 | FindAllMarkers filters and significance cut |
+| `PAIRWISE_MAX_CELLS` | 2,000 | Cells per cluster in the cluster-against-cluster tests |
+| `UNIQUE_MIN_LOGFC`, `UNIQUE_MIN_RATIO`, `TOP_UNIQUE_PLOT` | 0.25, 2, 15 | Unique-gene rule, and unique genes plotted per cluster |
+| `DOT_CAPS` | 5, 7, 10, 12, 15, 18 | Dot-plot caps (%) |
+| `IST` | size 10, 10 starts, 10,000 / 20,000 / 100,000 cells, 15 / 40 / 5 rounds, stop at 0.1% change | InSituType settings of the re-implementation |
+| `CANONICAL_MARKERS_FILE` | `canonical_markers_control.R` | The 17 marker lists (the same file for Control, AAA and TAA) |
+
+### Settings of the cell typing
+
+| Setting | Value | Meaning |
+|---|---|---|
+| `ct_cap_read` | 18 | Dot-plot values the canonical markers are read from (z and % are the same at every cap) |
+| `z_min` | 0.5 | A marker is expressed when its scaled average expression in the cluster is at least 0.5 (1 in the combined runs; see Step 1) ... |
+| `pct_min` | 3 | ... and it is detected in at least 3% of the cluster's cells (5% in the combined runs) |
+| `top_n_unique` | 100 | Unique genes: the top 100 genes of each cluster by `pct.1`, kept if in no other cluster's top 100 |
+| `n_unique_plot` | 20 | Unique genes plotted per cluster (the first 20 by `pct.1`) |
+| `caps_ct` | 10, 12, 15, 18 | Dot-size caps (%) of the labelled dot plots |
+| `lnc_genes` | LINC02398, AC005332.9, AC024901.1-1, AC024901.1-2, AC024901.1-3 | lncRNA probes, plotted side by side in their own box for every cluster in which at least one of them is a significant FindAllMarkers gene |
+| `ct_spec` | one row per cluster | The name of each cluster: cell type, code, cell state, the list that names it and the genes the state rests on |
+
+The labelled heatmaps and dot plots use the mean log-normalised expression and the share of detecting cells of every gene in every cluster, written by the Python run (`05_findallmarkers/mean_logexpr_gene_x_cluster.csv` and `pct_expressing_gene_x_cluster.csv`), scaled across clusters for each gene. The canonical markers of Step 1 are read from the run's own dot-plot values, so that the reading is the one shown in the dot plots of the 17 cell types.
+
+### The set-up code of this page
+
+1. **Packages:** `data.table` (tables) and `ggplot2` (the two redrawn maps). The package `magick` is used only to show the run's TIFF plots on the website.
+2. **The run:** the input object `in_file` and the results folder `res_dir`, both found from `config_AAA.yaml`; the chosen number of clusters read from `chosen_n_report.txt`, `parameters.csv` and `evidence_per_n.csv`.
+3. **Helpers:**
+   - `n_story()` writes the explanation of the chosen number of clusters from `evidence_per_n.csv` (used under "Choosing the number of clusters" and in the Summary);
+   - `map_all_clusters()` (in the maps section) draws an "All clusters" map with the cluster names in the legend only. A map that already exists and is newer than the table it is drawn from is not drawn again;
+   - `fmt()` formats numbers;
+   - `safe_name()` turns a cell type into a file name, as the Python script does.
+
+### Files written by this page and by its R script
+
+All in `N<n>/09_R_simplified_heatmaps_and_tables/`:
+
+| File | Content | Written by |
+|---|---|---|
+| `04_all_clusters_tissue_xy.png` | All clusters on the tissue, names in the legend only | page and R script |
+| `05_all_clusters_UMAP_InSituType_logliks.png` | All clusters on the log-likelihood UMAP, names in the legend only | page and R script |
+| `top_5_unique_genes_per_cluster.csv` | The table shown under the marker genes | page and R script |
+| `marker_lists_page_vs_run.csv` | Check that the run used the marker lists shown on this page | page and R script |
+| `markers_found_on_panel_per_celltype.csv` | Markers in each list and found on the 6K panel | page and R script |
+| `markers_found_on_panel_as_R_vectors.R` | The markers found on the panel, as R vectors | page and R script |
+| `01_celltype_score_heatmap.png` | Cell-type score of each cluster | R script only |
+| `02_markers_<NN>_<cell type>.png` | One marker heatmap per cell type | R script only |
+| `03_unique_genes_top5.png` | Top 5 unique genes of each cluster | R script only |
+
+The R script `AAA_Script4_Unsupervised_InSituType.R` runs all the R code of this page. It also keeps three further analyses that are not shown on this page: the cell-type score of each cluster, the marker heatmaps of the 17 cell types and the heatmap of the top 5 unique genes.
+
+### The workbook of the cell typing
+
+`Celltyping_Results/Final_celltyping_AAA_QC03_04_05_06_07_08_09_200counts.xlsx`:
+
+| Sheet | Content |
+|---|---|
+| `1_Table1_markers` | Table 1 |
+| `2_Table2_cell_types` | Table 2 |
+| `3_Canonical_expressed` | Step 1: every canonical marker expressed in every cluster, with its z, %, rank in the cluster and the cluster where it is reddest |
+| `4_Naming_evidence` | Step 2: per cluster, the strongest and next lists, the counts and the reasoning as written on this page |
+| `5_Lists_per_cluster` | Step 2: all 17 lists counted in every cluster |
+| `6_Unique_topN` | Step 3: every unique gene with `pct.1`, `pct.2`, `avg_log2FC`, `p_val_adj`, its rank by `pct.1` and whether it is plotted |
+| `7_lncRNAs` | The lncRNAs of interest: where each is significant, its ranks, and whether it is unique at the chosen top N |
+| `8_Genes_per_dotplot` | The genes of every labelled dot plot, in plotting order, with their block |
+| `9_DotPlot_values` | Mean log expression, z and % of every plotted gene in every cluster, with both labels |
+| `10_Settings` | The settings of the cell typing |
