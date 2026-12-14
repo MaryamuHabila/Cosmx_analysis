@@ -1,0 +1,523 @@
+---
+title: "Combined Control, TAA and AAA (200 transcripts): differential expression"
+subtitle: "The same cell type, then the same cell state, compared between Control, TAA and AAA; and a check within each condition"
+---
+
+This page compares gene expression between the three tissues of the combined clustering:
+
+| Condition | Tissue | Patients (one tissue section each) |
+|---|---|---|
+| **Control** | Non-diseased tissue from the human supra-infrarenal abdominal aorta | C1, C2, C3, C4, C5, C6, C7 |
+| **TAA** | Thoracic aortic aneurysm tissue | TAA1, TAA2, TAA3, TAA4, TAA5, TAA6 |
+| **AAA** | Abdominal aortic aneurysm tissue | AAA2, AAA38, AAA40, AAA45, AAA46, AAA48 |
+
+It uses the cells, clusters and names of the page **Combined_Control_TAA_and_AAA_200counts**: one InSituType clustering of all cells of the three slides (QC 03 at 200 transcripts), and its cell typing. Because the three tissues were clustered together, a cluster is the same cell population in Control, TAA and AAA, so a cell type can be compared with itself between the tissues.
+
+The page has three parts:
+
+1. **The same cell type between conditions.** All cells of one cell type (for example, all smooth muscle cells, contractile and synthetic together) in TAA against Control, AAA against Control, and TAA against AAA.
+2. **The same cell state between conditions.** One cell state on its own (for example, only the contractile SMCs), in the same three comparisons, for every cell type that has more than one cell state.
+3. **A check within each condition.** The patients of one condition are split at random into two groups, which are then compared. No real difference is expected between them.
+
+::: {.callout-important title="The KRT18+ cells are a cell type of their own"}
+The KRT18+ cluster is named **VSMC-derived KRT18+ stressed cells** (cell type) and **KRT18+ dedifferentiated VSMCs** (cell state). It is **never pooled with the smooth muscle cells**: the smooth muscle cells of Part 1 are SMC1 and SMC2 only, and the KRT18+ cells are compared only with the KRT18+ cells of another condition. The R script stops if the cell typing ever puts the KRT18+ cluster into a cell type with other clusters.
+:::
+
+Every result on this page is **smiDE-filtered**: genes at risk of segmentation error are removed before testing (see *How the comparisons are made*). Settings, folders and files are listed under **Settings and files** at the end of the page.
+
+```{r}
+#| label: setup
+#| code-fold: true
+#| code-summary: "Set-up code: the results folder of the run, the DE results and the script whose code is shown on this page"
+#| message: false
+#| warning: false
+suppressPackageStartupMessages({ library(data.table); library(knitr) })
+
+run_name    <- "Combined_Control_TAA_and_AAA_200counts"
+study       <- run_name
+res_dir     <- Sys.getenv("DE_RES_DIR", "/Volumes/Untitled 2/Celltyping_Dec/Combined_Control_200counts_minus08_set2_TAA_and_AAA_200counts")   # <- change here
+de_dir      <- file.path(res_dir, "Differential_Expression")
+out_dir     <- file.path(de_dir, "smiDE_filtered")
+ovw_dir     <- file.path(out_dir, "00_overview")
+script_file <- "Combined_Script5_Differential_Expression_200counts.R"      # in the folder of this page
+cohorts     <- c("Control", "TAA", "AAA")
+comparisons <- c("TAA_vs_Control", "AAA_vs_Control", "TAA_vs_AAA")
+padj_cut    <- 0.05
+lnc_genes   <- c("LINC02398", "AC005332.9", "AC024901.1-1", "AC024901.1-2", "AC024901.1-3")
+fmt         <- function(n) format(n, big.mark = ",", scientific = FALSE, trim = TRUE)
+safe_name   <- function(s) gsub("_+$", "", gsub("^_+", "", gsub("[^A-Za-z0-9+]+", "_", s)))
+
+stopifnot("no DE results - run the R script Combined_Script5_Differential_Expression_200counts.R first" =
+            file.exists(file.path(out_dir, "de_index.csv")))
+index <- fread(file.path(out_dir, "de_index.csv"))
+index[is.na(lnc_significant) | grepl("^[ ()]*$", lnc_significant), lnc_significant := ""]   # "" = no lncRNA significant
+if (file.exists(script_file)) knitr::read_chunk(script_file)               # the code shown on this page comes from the script
+```
+
+```{r}
+#| label: display-helper
+#| echo: false
+## Display only: copies the saved plots next to this page (TIFF converted to PNG) so they appear in the website.
+fig_dir <- file.path("figures_DE", study)
+png_of <- function(f, key) {                                               # key: a name unique to this plot
+  if (is.na(f) || !file.exists(f)) return(NA_character_)
+  dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+  dest <- file.path(fig_dir, paste0(safe_name(key), ".png"))
+  if (file.exists(dest) && file.mtime(dest) >= file.mtime(f)) return(dest)
+  if (grepl("\\.png$", f)) file.copy(f, dest, overwrite = TRUE)
+  else if (requireNamespace("magick", quietly = TRUE)) {
+    im <- magick::image_scale(magick::image_read(f), "2400x>"); magick::image_write(im, dest, format = "png")
+    rm(im); invisible(gc(FALSE))                                            # many plots: free each image at once
+  } else stop("the plots saved as TIFF need the R package magick:  install.packages(\"magick\")")
+  dest
+}
+pfmt   <- function(p) ifelse(is.na(p), NA_character_, ifelse(p < 1e-300, "< 1e-300", formatC(p, format = "g", digits = 3)))   # p-values as text
+md_img <- function(f, key) { d <- png_of(f, key); if (is.na(d)) "*(plot not found)*" else paste0("![](", d, ")") }
+## a table as markdown; long tables scroll
+show_tab <- function(x, scroll_after = 20) {
+  if (nrow(x) > scroll_after) cat('<div style="max-height: 480px; overflow-y: auto; font-size: 0.85em;">\n\n') else
+    cat('<div style="font-size: 0.85em;">\n\n')
+  print(knitr::kable(x, format = "pipe", align = "l")); cat("\n\n</div>\n\n")
+}
+```
+
+## How the comparisons are made
+
+### One sample is one patient: pseudobulk
+
+Each tissue section comes from a different patient, so the patients are the independent samples, not the cells. Testing thousands of cells as if they were independent would treat the cells of one patient as many replicates, and would call many genes significant only because one patient differs from another. The comparisons therefore use **pseudobulk** counts. For a group of cells (for example, the smooth muscle cells), the raw counts of that group's cells are **summed within each patient**, giving one column of counts per patient. The patients of the two conditions are then compared.
+
+A patient enters a comparison only if it has **at least 20 cells** of the group. A comparison between two conditions needs **at least 3 such patients in each condition**; otherwise it is not tested, and this page says so and shows how many cells each patient had.
+
+### Genes at risk of segmentation error are removed first: the smiDE filter
+
+In spatial data, a cell's transcripts can be assigned to its neighbour when the cell outlines are drawn (segmentation). A smooth muscle gene can then appear in a macrophage that lies next to smooth muscle cells. If one condition has more of such neighbours, the gene can look different between conditions without being expressed by the cell type at all.
+
+The smiDE package (`smiDE::overlap_ratio_metric`) measures this risk for every gene and every cell type, separately in each condition. For each cell type it compares the gene's mean expression in the **neighbouring cells of other cell types** (within 0.05 mm) with its mean expression in the **cell type itself**. A ratio of 1 or more means the neighbours express the gene at least as strongly as the cell type does, so the cell type's counts of that gene may come from its neighbours. **Such genes are removed** from a comparison when the ratio is 1 or more in **either** of the two conditions compared. Neighbours are always cells of other cell types, never cells of the same cell type. The low-quality clusters are never compared, but they still count as neighbours. The KRT18+ cells are their own cell type here too: for the smooth muscle cells they are neighbours of another cell type, and the reverse.
+
+### Then: low expression, and the test
+
+1. **Low expression.** Genes with too few counts in the pseudobulk samples to be tested reliably are removed (`edgeR::filterByExpr`, at least 10 counts in enough samples and 15 in total).
+2. **The test.** DESeq2 compares the patients of the two conditions (design `~ condition`, Wald test). The p-values are corrected for the number of genes tested (Benjamini–Hochberg); a gene is **significant when the adjusted p-value (`padj`) is below 0.05**.
+3. **Direction.** The log2 fold change is always **first condition / second condition**: in *TAA vs Control*, a positive value means higher in TAA. A log2 fold change of 1 is twice as high.
+
+```{r de-overlap, eval=FALSE}
+#| code-fold: true
+#| code-summary: "R code: the smiDE overlap ratio of every gene, per condition, and the gene filter (from the R script, STEP 2)"
+```
+
+```{r de-run, eval=FALSE}
+#| code-fold: true
+#| code-summary: "R code: one pseudobulk DESeq2 comparison and its tables (from the R script, STEP 3)"
+```
+
+### What each result shows
+
+Every comparison is shown in the same way:
+
+- **A sentence** giving the patients and cells compared, the number of genes tested after the two filters, and the number of significant genes.
+- **The five lncRNAs of interest** (`r paste(lnc_genes, collapse = ", ")`): whether each was tested (or removed, and why), its log2 fold change and its `padj`.
+- **A volcano plot.** Each dot is a gene: log2 fold change across, −log10 p-value up. Significant genes are red (higher in the first condition) or blue (lower). The most significant are named. **The lncRNAs of interest are always circled and named in green**, significant or not.
+- **A dot plot with one row per patient.** The rows are the patients of the two conditions (the first condition on top, a dotted line between the conditions). The columns are the significant genes (or, if there are none, the genes with the smallest p-values), then, **after a dashed line, the lncRNAs of interest in green**. The colour is the gene's mean expression in the patient's cells, scaled across the patients (red = high); the size is the share of the patient's cells that detect it. A real difference shows the same colour in most patients of a condition, not in one patient only.
+- **A table.** When genes are significant, **every significant gene** is listed. When none is, the page says so clearly and lists the **20 genes with the smallest p-values among those higher in the first condition and the 20 among those lower**, none of which is significant.
+
+The table columns: `log2FC` (first / second condition), `lfcSE` (its standard error), `pvalue`, `padj` (adjusted p-value), `baseMean` (mean normalised pseudobulk count), the mean normalised count in each condition, and the share of cells (%) detecting the gene in each condition. lncRNAs of interest are in **bold**.
+
+::: {.callout-important title="What comparisons between the three tissues can and cannot tell"}
+- **Each condition is on its own slide.** A difference between conditions is therefore also a difference between slides (staining, detection, background), and the two cannot be separated with these data.
+- **The Control tissue comes from the abdominal aorta.** *AAA vs Control* compares tissue from the same aortic region. *TAA vs Control* and *TAA vs AAA* also compare the thoracic with the abdominal aorta, so a difference there can come from the region as well as the disease.
+- **The QC differs slightly.** At QC 08, the Control object removed cells with log2(SBR) < −1, the TAA and AAA objects cells with log2(SBR) < 0.
+- **Few patients.** Six or seven patients per condition, fewer when a cell type is rare. A missing significant result means that no difference was found with these patients, not that none exists.
+- **A significant gene** is expressed at a different level in that cell type between the conditions, across patients. It does not by itself say why.
+:::
+
+## Patients and cells
+
+### The patients
+
+Every cell's patient is read from its tissue section.
+
+```{r}
+#| label: patients
+pt <- fread(file.path(ovw_dir, "patients.csv"))
+pt[, .(condition, patient, tissue_section = sections, cells = n_cells, `cells compared (low-quality excluded)` = n_cells_compared)]
+```
+
+**Check: the clustered cells found in the combined object.** The raw counts come from the combined object; every clustered cell is looked up there, slide by slide. `not_found` counts clustered cells that the object does not hold; they are left out (listed in `00_overview/clustered_cells_not_in_combined_object.csv`).
+
+```{r}
+#| label: cells-matched
+f <- file.path(ovw_dir, "cells_matched_to_combined_object.csv")
+if (file.exists(f)) fread(f) else cat("(no check table found)\n")
+```
+
+### The cell types found
+
+```{r}
+#| label: celltypes-found
+ctf <- fread(file.path(ovw_dir, "cells_per_celltype_per_condition.csv"))
+ctf[, .(cluster, `cell type` = cell_type, code, `cell state` = cell_state, compared = !excluded, Control, TAA, AAA)]
+```
+
+```{r}
+#| label: celltypes-sentence
+#| echo: false
+#| results: asis
+n_ct <- uniqueN(ctf[excluded == FALSE, cell_type]); n_cs <- nrow(ctf[excluded == FALSE])
+lq <- ctf[excluded == TRUE]
+multi <- ctf[excluded == FALSE, .N, by = cell_type][N > 1]
+cat(sprintf(paste0("**%d clusters were named in the cell typing.** %d of them are low-quality clusters (%s) and are not compared. ",
+                   "The other %d clusters form **%d cell types** and **%d cell states**%s. Part 1 compares the %d cell types, Part 2 the cell states of the cell types with more than one."),
+            nrow(ctf), nrow(lq), paste(lq$code, collapse = ", "), n_cs, n_ct, n_cs,
+            if (nrow(multi)) paste0(": ", paste(sprintf("%s have %d states", multi$cell_type, multi$N), collapse = "; "),
+                                    ", every other cell type is one cell state") else "", n_ct), "\n\n")
+```
+
+### Which comparisons can be tested
+
+The number of patients with at least 20 cells of each cell type and cell state, in each condition. A comparison is tested when both conditions have at least 3 such patients.
+
+```{r}
+#| label: enough
+fread(file.path(ovw_dir, "patients_with_enough_cells.csv"))
+```
+
+### The lncRNAs of interest, and the genes kept by the smiDE filter
+
+```{r}
+#| label: lnc-panel
+fread(file.path(ovw_dir, "lncRNAs_of_interest_on_panel.csv"))
+```
+
+The share of panel genes that the smiDE filter keeps for each cell type (overlap ratio below 1), in each condition:
+
+```{r}
+#| label: smide-safe
+fread(file.path(ovw_dir, "smiDE_pct_genes_safe_per_celltype.csv"))
+```
+
+**How to read it.** A low percentage means that the cell type lies among other cell types whose genes reach it through segmentation, so many genes are removed for it. Only the genes kept for a cell type in both conditions of a comparison are tested.
+
+```{r}
+#| label: show-one
+#| echo: false
+## writes the result of one comparison: sentence, lncRNAs, volcano and dot plot (tabs), table
+cmp_name <- function(r) paste(r$test, "vs", r$ref)
+lnc_block <- function(d) {
+  f <- file.path(d, "lncRNAs_of_interest.csv"); if (!file.exists(f)) return(invisible())
+  l <- fread(f)
+  l[, result := fifelse(reason != "tested", paste0("not tested: ", reason),
+                 fifelse(significant, paste0("**significant** (", gsub("_", " ", direction), ")"), "tested, not significant"))]
+  cat("**The lncRNAs of interest in this comparison:**\n\n")
+  show_tab(l[, .(lncRNA = paste0("**", gene, "**"), result, log2FC = round(log2FoldChange, 2), pvalue = pfmt(pvalue), padj = pfmt(padj))])
+}
+res_table <- function(d, r) {
+  x <- fread(file.path(d, "table_shown.csv"))
+  tt <- r$test_tag; rt <- r$ref_tag
+  y <- x[, .(gene = fifelse(lncRNA_of_interest, paste0("**", gene, "**"), gene), log2FC = round(log2FoldChange, 2), lfcSE = round(lfcSE, 2),
+             pvalue = pfmt(pvalue), padj = pfmt(padj), baseMean = round(baseMean, 1))]
+  for (cn in c(paste0("mean_norm_", c(tt, rt)), paste0("pct_cells_", c(tt, rt)))) if (cn %in% names(x)) y[, (cn) := round(x[[cn]], 2)]
+  if (r$n_significant == 0) y[, shown := sub(" by p-value.*", "", x$shown_because)]
+  show_tab(y)
+}
+show_one <- function(r, level, key) {
+  d <- file.path(out_dir, r$dir)
+  cat(strrep("#", level), " ", cmp_name(r), "\n\n", sep = "")
+  if (r$status != "done") {
+    st <- fread(file.path(d, "samples.csv"))
+    cat("::: {.callout-warning title=\"Not tested\"}\n", sub("^not tested: ", "", r$status), ".\n\n", sep = "")
+    cat("Cells of this group in each patient: ",
+        paste(st[, sprintf("%s %s (%s)", condition, patient, fmt(n_cells))], collapse = "; "), ".\n:::\n\n", sep = "")
+    return(invisible())
+  }
+  cat(sprintf(paste0("%s patients of %s (%s cells) were compared with %s patients of %s (%s cells). Of the %s panel genes, %s were removed by ",
+                     "the smiDE filter and %s for low expression, leaving **%s genes tested**.\n\n"),
+              r$n_patients_test, r$test, fmt(r$n_cells_test), r$n_patients_ref, r$ref, fmt(r$n_cells_ref), fmt(r$n_genes_panel),
+              fmt(r$n_removed_smiDE), fmt(r$n_removed_low_expr), fmt(r$n_genes_tested)))
+  if (r$n_significant > 0) {
+    cat(sprintf("::: {.callout-tip title=\"%s significant genes\"}\n**%s genes are significantly differentially expressed** (padj < %s): **%s higher** and **%s lower** in %s than in %s. All of them are in the table below.%s\n:::\n\n",
+                r$n_significant, r$n_significant, padj_cut, r$n_up, r$n_down, r$test, r$ref,
+                if (nzchar(r$lnc_significant)) paste0(" Significant lncRNAs of interest: **", r$lnc_significant, "**.") else
+                  " None of the lncRNAs of interest is significant."))
+  } else {
+    cat(sprintf("::: {.callout-note title=\"No significant gene\"}\n**No gene was significantly differentially expressed** between %s and %s in this group of cells (no gene with padj < %s among the %s genes tested). The table below lists, for reference only, the %s genes with the smallest p-values among those higher in %s and the %s among those lower; **none of them is significant**.\n:::\n\n",
+                r$test, r$ref, padj_cut, fmt(r$n_genes_tested), 20, r$test, 20))
+  }
+  lnc_block(d)
+  cat("::: {.panel-tabset}\n\n")
+  cat(strrep("#", level + 1), " Volcano plot\n\n", md_img(file.path(d, "volcano.tiff"), paste0(key, "_volcano")), "\n\n", sep = "")
+  cat(strrep("#", level + 1), " Dot plot (one row per patient)\n\n", md_img(file.path(d, "dotplot.tiff"), paste0(key, "_dotplot")), "\n\n", sep = "")
+  cat(":::\n\n")
+  cat(if (r$n_significant > 0) "**All significant genes:**\n\n" else "**Top 20 higher and top 20 lower by p-value (not significant):**\n\n")
+  res_table(d, r)
+}
+## an overview table: one row per group, one column per comparison
+overview <- function(prt, groups) {
+  x <- index[part == prt]
+  x[, cell := fifelse(status != "done", "not tested",
+               fifelse(n_significant == 0, "0", sprintf("%d (%d higher, %d lower)", n_significant, n_up, n_down)))]
+  w <- dcast(x, group ~ comparison, value.var = "cell")
+  w <- w[match(groups, group)]
+  setnames(w, c("group", comparisons), c(if (prt == "1_Same_celltype") "cell type" else "cell state", sub("_vs_", " vs ", comparisons)))
+  w
+}
+ct_groups <- unique(index[part == "1_Same_celltype", group])
+cs_groups <- unique(index[part == "2_Same_cell_state", group])
+```
+
+## Part 1: the same cell type between conditions
+
+**What is compared.** All cells of one cell type are compared between two conditions. At 200 transcripts several cell types hold more than one cell state, and Part 1 pools them:
+
+- **Smooth muscle cells** = contractile SMCs (SMC1) + synthetic SMCs (SMC2).
+- **Macrophages** = inflammatory (Mac1) + tissue-resident (Mac2) macrophages.
+- **Lymphocytes** = T cells + B cells.
+- **Plasma cells** = lambda (PlasmaL) + kappa (PlasmaK) plasma cells.
+- **Fibroblasts** (Fib1) and **endothelial cells** (EC) are one cluster each.
+- **VSMC-derived KRT18+ stressed cells** (KRT18+ dedifferentiated VSMCs) are one cluster, compared **on their own**. They are not part of the smooth muscle cells.
+
+The low-quality clusters are not compared. Each cell type is compared three times:
+
+1. **TAA vs Control.** Genes expressed at a different level in the cell type in thoracic aneurysm than in non-diseased aorta. Because the Control tissue is abdominal, a difference may come from the disease or from the aortic region.
+2. **AAA vs Control.** The same question for abdominal aneurysm. Both tissues come from the abdominal aorta, so this is the comparison least affected by region.
+3. **TAA vs AAA.** Genes that differ between the two aneurysms in the same cell type. A difference may come from the disease, from the region (thoracic or abdominal), or from both.
+
+**What a result can mean.** A significant gene is expressed at a different level in that cell type between the conditions. Where a cell type pools several cell states, a difference can arise in two ways: the cells themselves express the gene at another level, or the **mix of cell states** differs between the conditions. If, for example, synthetic SMCs make up more of the smooth muscle cells in TAA, genes of synthetic SMCs will look higher in the smooth muscle cells of TAA even if no cell changed. Part 2 compares each cell state on its own and tells the two apart.
+
+**Smooth muscle cells come first, then endothelial cells, then the other cell types; the KRT18+ cells come last.** The overview gives the number of significant genes of every comparison:
+
+```{r}
+#| label: part1-overview
+#| echo: false
+#| results: asis
+show_tab(overview("1_Same_celltype", ct_groups), scroll_after = 50)
+```
+
+```{r}
+#| label: part1-results
+#| echo: false
+#| results: asis
+for (g in ct_groups) {
+  cat("### ", g, "\n\n", sep = "")
+  cat("Cell states pooled: ", index[part == "1_Same_celltype" & group == g, members][1], ".\n\n", sep = "")
+  if (grepl("KRT18", g)) cat("These cells are compared only with the KRT18+ cells of the other condition; they are never pooled with the smooth muscle cells.\n\n")
+  for (cmp in comparisons) {
+    r <- index[part == "1_Same_celltype" & group == g & comparison == cmp]
+    if (nrow(r)) show_one(r[1], 4, paste("p1", g, cmp))
+  }
+}
+```
+
+## Part 2: the same cell state between conditions
+
+**What is compared.** One cell state, one cluster, against itself in two conditions, for every cell type made of several cell states. Comparing like with like removes the effect of a different mix of states. A cell type of one cluster (fibroblasts, endothelial cells, the KRT18+ cells) would give exactly the result of Part 1, so it is not repeated here.
+
+```{r}
+#| label: part2-note
+#| echo: false
+#| results: asis
+n_state_ct <- ctf[excluded == FALSE, .N, by = cell_type]
+if (!length(cs_groups)) {
+  cat("::: {.callout-note title=\"Part 2 is not needed\"}\n",
+      "**Every cell type of this clustering is a single cell state.** Comparing a cell state on its own would compare exactly the same cells as Part 1, ",
+      "so Part 1 already shows every cell state between the conditions, and no separate comparison was run.\n:::\n\n", sep = "")
+} else cat("Cell types with more than one cell state: ", paste(n_state_ct[N > 1, cell_type], collapse = ", "), ". Their cell states are compared one by one below.\n\n", sep = "")
+```
+
+```{r}
+#| label: part2-overview
+#| echo: false
+#| results: asis
+if (length(cs_groups)) show_tab(overview("2_Same_cell_state", cs_groups), scroll_after = 50)
+```
+
+```{r}
+#| label: part2-results
+#| echo: false
+#| results: asis
+for (g in cs_groups) {
+  cat("### ", g, "\n\n", sep = "")
+  cat("Cluster: ", index[part == "2_Same_cell_state" & group == g, members][1], ".\n\n", sep = "")
+  for (cmp in comparisons) {
+    r <- index[part == "2_Same_cell_state" & group == g & comparison == cmp]
+    if (nrow(r)) show_one(r[1], 4, paste("p2", g, cmp))
+  }
+}
+```
+
+## Part 3: a check within each condition (random groups of patients)
+
+**Why.** Parts 1 and 2 compare patients of two conditions. This part asks what the same test finds when **no condition separates the two groups**. The patients of one condition are split into two groups at random, and the two groups are compared with exactly the same method (pseudobulk, smiDE filter, DESeq2), for every cell type of Part 1 and every cell state of Part 2. The two groups differ only in which patients they hold. **No significant gene is expected.** Genes found here would come from differences between individual patients or their tissue sections, and would warn that some results of Parts 1 and 2 could arise in the same way.
+
+**How the groups were made.**
+
+- **Control:** 7 patients, split into 4 and 3. The first combination was given by hand (C3, C4, C5, C6 against C1, C2, C7); the other two were drawn at random.
+- **TAA:** 6 patients, split into 3 and 3; three combinations drawn at random.
+- **AAA:** 6 patients, split into 3 and 3; three combinations drawn at random, with **AAA45 and AAA38 always in different groups**.
+- The random draw uses a fixed seed, so it gives the same groups every time the script is run. Two combinations never hold the same split.
+- Each group has only 3 or 4 patients, so a comparison here is tested when **at least 2 patients of each group** have at least 20 cells of the group of cells. No volcano or dot plot is drawn here; only significant results are shown.
+
+**The three combinations of each condition:**
+
+```{r}
+#| label: rnd-combos
+#| echo: false
+#| results: asis
+cmb <- fread(file.path(ovw_dir, "randomisation_combinations.csv"))
+show_tab(cmb[, .(condition, combination, `group 1` = group_1, `group 2` = group_2)])
+```
+
+**The result of every combination at a glance:**
+
+```{r}
+#| label: rnd-overview
+#| echo: false
+#| results: asis
+r3 <- index[part == "3_Within_condition"]
+ov3 <- r3[, .(`groups of cells tested` = sum(status == "done"), `not tested (too few patients)` = sum(status != "done"),
+              `groups with a significant gene` = sum(status == "done" & n_significant > 0),
+              `significant genes in total` = sum(n_significant[status == "done"])), by = .(condition = cohort, combination)]
+ov3 <- merge(ov3, cmb[, .(condition, combination, `group 1` = group_1, `group 2` = group_2)], by = c("condition", "combination"))
+ov3 <- ov3[order(match(condition, cohorts), combination)]
+show_tab(ov3)
+n_any <- sum(ov3$`significant genes in total`)
+if (n_any == 0) {
+  cat("::: {.callout-important title=\"No significant gene in any random split\"}\n",
+      "**In none of the ", nrow(ov3), " random splits (3 per condition) was any gene significantly differentially expressed** (padj < ", padj_cut,
+      ") between the two groups of patients, in any cell type or cell state tested. Patients of the same condition did not differ from each other by this test.\n:::\n\n", sep = "")
+} else {
+  cat("::: {.callout-warning title=\"Significant genes in some random splits\"}\n",
+      "**", n_any, " significant genes** were found in total between random groups of patients of the same condition, in ",
+      sum(ov3$`groups with a significant gene`), " groups of cells. They are listed below, combination by combination. ",
+      "Such genes differ between individual patients rather than between conditions; the same genes in Parts 1 and 2 should be read with this in mind.\n:::\n\n", sep = "")
+}
+```
+
+```{r}
+#| label: rnd-results
+#| echo: false
+#| results: asis
+for (k in cohorts) {
+  cat("### ", k, "\n\n", sep = "")
+  for (j in sort(unique(r3[cohort == k, combination]))) {
+    rr <- r3[cohort == k & combination == j]
+    cat("#### ", k, ", combination ", j, ": ", rr$group_1[1], "  vs  ", rr$group_2[1], "\n\n", sep = "")
+    done <- rr[status == "done"]; skipped <- rr[status != "done"]; hit <- done[n_significant > 0]
+    if (!nrow(hit)) {
+      cat("::: {.callout-important title=\"No significant gene\"}\n**No gene was significantly differentially expressed** between group 1 (",
+          rr$group_1[1], ") and group 2 (", rr$group_2[1], ") in any of the ", nrow(done), " groups of cells tested (padj < ", padj_cut, ").\n:::\n\n", sep = "")
+    } else {
+      cat("::: {.callout-warning title=\"Significant genes found\"}\n**", sum(hit$n_significant), " significant genes** in ", nrow(hit),
+          " of the ", nrow(done), " groups of cells tested: ", paste(sprintf("%s (%d)", hit$group, hit$n_significant), collapse = "; "),
+          ". Their tables follow (log2FC = group 1 / group 2).\n:::\n\n", sep = "")
+      for (i in seq_len(nrow(hit))) {
+        h <- hit[i]
+        cat("**", h$group, "** (", if (h$members == "1_Same_celltype") "cell type" else "cell state", "): ", h$n_significant, " significant genes, ", h$n_up, " higher and ", h$n_down,
+            " lower in group 1.\n\n", sep = "")
+        x <- fread(file.path(out_dir, h$dir, "significant.csv"))
+        show_tab(x[, .(gene = fifelse(lncRNA_of_interest, paste0("**", gene, "**"), gene), log2FC = round(log2FoldChange, 2),
+                       lfcSE = round(lfcSE, 2), pvalue = pfmt(pvalue), padj = pfmt(padj), baseMean = round(baseMean, 1))])
+      }
+    }
+    cat("Tested: ", if (nrow(done)) paste(done$group, collapse = ", ") else "none", ".", sep = "")
+    if (nrow(skipped)) cat(" Not tested (fewer than 2 patients of a group with at least 20 cells): ", paste(skipped$group, collapse = ", "), ".", sep = "")
+    cat("\n\n")
+  }
+}
+```
+
+## Summary
+
+```{r}
+#| label: summary
+#| echo: false
+#| results: asis
+part_txt <- function(prt, what) {
+  x <- index[part == prt]; d <- x[status == "done"]; s <- d[n_significant > 0]
+  txt <- sprintf("**%s.** %d comparisons were planned (%d %ss × 3 comparisons); %d were tested and %d could not be, because too few patients had at least 20 cells. ",
+                 if (prt == "1_Same_celltype") "Part 1, the same cell type" else "Part 2, the same cell state",
+                 nrow(x), uniqueN(x$group), what, nrow(d), nrow(x) - nrow(d))
+  txt <- paste0(txt, if (nrow(s)) sprintf("Significant genes (padj < %s) were found in %d of them: %s. ", padj_cut, nrow(s),
+                                           paste(sprintf("%s, %s vs %s (%d: %d higher, %d lower)", s$group, s$test, s$ref, s$n_significant, s$n_up, s$n_down), collapse = "; ")) else
+                   "No gene was significantly differentially expressed in any of them. ")
+  l <- d[nzchar(lnc_significant)]
+  paste0(txt, if (nrow(l)) paste0("lncRNAs of interest significant: ", paste(sprintf("%s, %s vs %s: %s", l$group, l$test, l$ref, l$lnc_significant), collapse = "; "), ".")
+              else "None of the lncRNAs of interest was significant.")
+}
+cat(part_txt("1_Same_celltype", "cell type"), "\n\n")
+cat(if (nrow(index[part == "2_Same_cell_state"])) part_txt("2_Same_cell_state", "cell state") else
+      "**Part 2, the same cell state.** Not needed: every cell type is a single cell state, so Part 1 already compares every cell state.", "\n\n")
+cat(sprintf("**Part 3, the check within each condition.** %d random splits of patients (3 per condition) were compared in %d groups of cells. %s\n\n",
+            nrow(ov3), sum(ov3$`groups of cells tested`),
+            if (n_any == 0) "**No gene was significantly differentially expressed between random groups of patients of the same condition.**" else
+              sprintf("%d significant genes were found in total (listed in Part 3); results of Parts 1 and 2 for the same genes and cells should be read with care.", n_any)))
+```
+
+```{r}
+#| label: overview-plot
+#| echo: false
+f <- file.path(out_dir, "DE_overview_n_significant.tiff")
+if (file.exists(f)) knitr::include_graphics(png_of(f, "overview_n_significant"))
+```
+
+**How to read it.** One bar per cell type (top) or cell state (bottom) and comparison: to the right, genes higher in the first condition; to the left, genes lower. A missing bar means no significant gene, or a comparison that could not be tested (see the overview tables of Parts 1 and 2).
+
+## Settings and files
+
+### How to run
+
+1. Run the R script **`Combined_Script4_Unsupervised_InSituType_200counts.R`** (the clustering and the cell typing), if not done already. Its cell typing (`N14/Celltyping_results/Table2_cell_types.csv`) gives the names used here.
+2. Run the R script **`Combined_Script5_Differential_Expression_200counts.R`** in RStudio (`source("Combined_Script5_Differential_Expression_200counts.R", echo = TRUE)`). It reads the combined object, the clusters and the cell types, checks that the KRT18+ cells form a cell type of their own, finds the patient of every cell, computes the smiDE overlap ratios (once; they are reused afterwards), runs every comparison of Parts 1, 2 and 3, and writes the results.
+3. Render this page. It only reads the results; it computes nothing.
+
+If the tissue section names do not name the patients, the script stops and writes `sample_sheet_TEMPLATE.csv` in `Differential_Expression/`: fill in the `patient` column, save it as `sample_sheet.csv` and run the script again.
+
+### Settings
+
+```{r}
+#| label: settings
+fread(file.path(out_dir, "parameters.csv"))
+```
+
+| Setting | Value | Meaning |
+|---|---|---|
+| `min_cells_per_sample` | 20 | A patient enters a comparison with at least 20 cells of the group |
+| `min_samples_per_condition` | 3 | Parts 1 and 2: at least 3 such patients in each condition |
+| `min_samples_per_group_rnd` | 2 | Part 3: at least 2 such patients in each random group |
+| `min_count`, `min_total_count` | 10, 15 | `edgeR::filterByExpr` low-expression filter |
+| `overlap_radius_mm`, `overlap_ratio_cut` | 0.05, 1 | smiDE: neighbours within 0.05 mm; ratio ≥ 1 removed (in either condition) |
+| `padj_cut` | 0.05 | Significance (Benjamini–Hochberg adjusted p-value) |
+| `n_top_table` | 20 | No significant gene: top 20 higher and top 20 lower by p-value shown |
+| `n_dot_sig`, `n_dot_ns` | 15, 10 | Genes per direction in the dot plots (significant / not significant) |
+| `apart_regex` | KRT18 | The KRT18+ cluster must be a cell type of its own (never pooled with the smooth muscle cells) |
+| `lnc_genes` | `r paste(lnc_genes, collapse = ", ")` | lncRNAs of interest |
+| `rand_seed`, `n_random` | 2026, 3 | Part 3: seed of the random draw, combinations per condition |
+
+### Folders and files
+
+```
+<results folder>/Differential_Expression/smiDE_filtered/
+├── 00_overview/                    patients.csv, cells_per_celltype_per_condition.csv, cells_per_group_per_patient.csv,
+│                                   patients_with_enough_cells.csv, randomisation_combinations.csv,
+│                                   lncRNAs_of_interest_on_panel.csv, smiDE_pct_genes_safe_per_celltype.csv
+├── Overlap_ratio/                  smiDE overlap ratios of every gene and cell type, per condition (reused)
+├── 1_Same_celltype/<comparison>/<cell type>/
+├── 2_Same_cell_state/<comparison>/<cell state>/
+│     all_genes.csv            every gene tested: log2FC, lfcSE, pvalue, padj, means, % cells, overlap ratios, direction
+│     significant.csv          the genes with padj < 0.05
+│     table_shown.csv          the table of this page (significant genes, or top 20 higher + top 20 lower)
+│     lncRNAs_of_interest.csv  the five lncRNAs: tested or removed (why), log2FC, padj
+│     samples.csv              cells of the group in every patient, and which patients were included
+│     gene_filters.csv         why each gene was tested or removed
+│     volcano.tiff, dotplot.tiff (+ dotplot_values.csv), PCA.tiff (300 dpi)
+│     pseudobulk_raw_counts.csv, normalised_counts.csv, dds.RDS
+│     (or SKIPPED_why.txt when a comparison could not be tested)
+├── 3_Within_condition_randomisation/<condition>/combination_<k>/<1_Same_celltype | 2_Same_cell_state>/<group>/
+│                                   the same files, without plots
+├── de_index.csv                    one row per comparison (read by this page)
+├── DE_results_smiDE_filtered.xlsx  summary, random groups and every significant table (lncRNA rows in green)
+├── DE_overview_n_significant.tiff
+└── parameters.csv, sessionInfo.txt
+```
+
+The pseudobulk PCA of every comparison (`PCA.tiff`, one dot per patient) is saved but not shown here; it is the place to look when one patient seems to drive a result.
