@@ -613,7 +613,7 @@ show_png(file.path(d08m, "map_QC08_low_SBR_per_section_grid.png"), "qc08")
 
 **What QC 08 removes.** Whole cells in tissue regions where the detected signal per gene is lower than the background per negative probe, with their transcripts. Because the values are smoothed, flagged cells form patches rather than scattered single cells.
 
-**Why it matters.** In such regions a large part of each cell's counts may be non-specific, so expression differences there cannot be trusted. **What to check:** a low-SBR patch can also be biological, for example a region of cells with little RNA; the WTX guide (3.3) notes that one such region partly overlapped with FOV-QC flags. Compare the SBR map with the QC 05 maps. The table above also gives, for each section, the cells below −1, so the share flagged at 0 can be set against the stricter threshold used for Control.
+**Why it matters.** In such regions a large part of each cell's counts may be non-specific, so expression differences there cannot be trusted. **What to check:** a low-SBR patch can also be biological, for example a region of cells with little RNA; the WTX guide (3.3) notes that one such region partly overlapped with FOV-QC flags. Compare the SBR map with the QC 05 maps. The table above also gives, for each section, the cells below −1, so the share flagged at 0 can be compared with the stricter threshold used for Control.
 
 The smoothing is done in R with `smoothed_sbr()` (Settings and files), which computes the same Gaussian-kernel weighting that the WTX guide computes with the Python package liana.
 
@@ -1659,7 +1659,7 @@ The folded code at the top of the page:
 | `export_files()`, `slide_of_cell()` | Find the transcript file of the export and the slide it belongs to | 09 |
 | `prepare_transcripts()`, `cell_keys()` | Link every transcript to its AtoMx cell and write one file per section | 09 |
 | `proseg_binary()`, `proseg_args()`, `quote_for_shell()` | Find and call ProSeg | 09 |
-| `score_proseg_section()` | Check the ProSeg output against its input and compute purity per cell | 09 |
+| `score_proseg_section()` | Compare the ProSeg output with its input and compute purity per cell | 09 |
 | `draw_flag_slide()`, `draw_flag_grid()`, `save_flag_per_section()` | Maps of flagged cells | all |
 | `upset_cells()`, `upset_tx()` | UpSet plots of cells and of transcripts | combined |
 | `build_filtered_object()`, `get_counts()`, `same_counts()` | Build and check the filtered Seurat object | filtering |

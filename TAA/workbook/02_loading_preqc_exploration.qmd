@@ -388,7 +388,7 @@ for (nm in names(split_cells)) {
 
 On the map, each section is labelled with its final name, its DBSCAN group (and piece, for the split group) and its number of cells. The close-up shows the split group alone.
 
-::: {.callout-important title="Check the sections against the slide image in AtoMx"}
+::: {.callout-important title="Compare the sections with the slide image in AtoMx"}
 - **Number of sections:** it should equal the number of tissue pieces on the slide. If one piece is split in two, increase `eps_mm`; if two pieces are joined, decrease it.
 - **Split:** in the close-up, each colour must cover exactly one tissue piece. If it does not, set `method: "line"` and `line: [x1, y1, x2, y2]` under `split_sections` (two points of a cutting line, read off the close-up's axes) and run the page again.
 - **Names:** `S1_sec01` … are positions, not sample IDs. To use sample names, open `section_name_mapping_template.yaml` (in the output folder), paste it into the configuration file under `sections:`, replace the names on the right, and run the page again.
@@ -766,7 +766,7 @@ transcript_bands:
 | `px_um` | Size of one CosMx image pixel: 0.120280945 µm. Converts cell areas and positions between pixels and µm | 1, 2, 7 |
 | `control_probe_regex` | Names of the control probes in AtoMx; used only when the object has to be built from the flat files | 1 |
 | `required_assays`, `required_metadata` | What the later QC steps need; checked in Step 2 | 2 |
-| `expected_n_fov`, `expected_n_cells` | **Copied by hand from the study summary in AtoMx** (393 non-empty FOVs, about 251,000 cells; AtoMx rounds the cell number, so the exact count is only reported, not checked) before the script was run. They are not computed: Step 3 compares the export against them. Set them to `null` to skip the check | 3 |
+| `expected_n_fov`, `expected_n_cells` | **Copied by hand from the study summary in AtoMx** (393 non-empty FOVs, about 251,000 cells; AtoMx rounds the cell number, so the exact count is only reported, not checked) before the script was run. They are not computed: Step 3 compares the export with them. Set them to `null` to skip the check | 3 |
 | `slide_name_column` | `null`: the slide name is taken from the first of `Run_Tissue_name`, `tissue`, `slide_ID`, `Run_name` present | 3 |
 | `slide_gap_mm` | Gap between slides on whole-study maps: 2 mm | 3 |
 | `sections: eps_mm`, `min_pts` | DBSCAN settings: 1 mm and 1 (see Step 6) | 6 |

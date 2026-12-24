@@ -1589,7 +1589,7 @@ The folded code at the top of the page:
 | `export_files()`, `resolve_export_dir()` | Find the export and its transcript file | 09 |
 | `prepare_transcripts()`, `cell_keys()` | Link every transcript to its AtoMx cell and write one file per section | 09 |
 | `proseg_binary()`, `proseg_args()`, `quote_for_shell()` | Find and call ProSeg | 09 |
-| `score_proseg_section()` | Check the ProSeg output against its input and compute purity per cell | 09 |
+| `score_proseg_section()` | Compare the ProSeg output with its input and compute purity per cell | 09 |
 | `draw_flag_slide()`, `draw_flag_grid()`, `save_flag_per_section()` | Maps of flagged cells | all |
 | `upset_cells()`, `upset_tx()` | UpSet plots of cells and of transcripts | combined |
 | `build_filtered_object()`, `get_counts()`, `same_counts()` | Build and check the filtered Seurat object | filtering |

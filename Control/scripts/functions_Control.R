@@ -507,7 +507,7 @@ plot_band_xy <- function(d, cols, n_tab, unit_txt, title, subtitle, legend_title
 
 ## =============================================================================
 ## filtered Seurat object (Control script 11): kept cells' counts + metadata, control
-## assays, centroids of every slide image; checked against the original
+## assays, centroids of every slide image; compared with the original
 ## =============================================================================
 build_filtered_object <- function(obj, keep_cells, md_all, ctrl_counts, rna_all, centroids_by_image) {
   md_keep <- md_all[keep_cells, , drop = FALSE]

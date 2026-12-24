@@ -1044,7 +1044,7 @@ Running this page again: results already made are re-used
 </div>
 </div>
 <p><strong>What QC 08 removes.</strong> Whole cells in tissue regions where the detected signal per gene is lower than the background per negative probe, with their transcripts. Because the values are smoothed, flagged cells form patches rather than scattered single cells.</p>
-<p><strong>Why it matters.</strong> In such regions a large part of each cell’s counts may be non-specific, so expression differences there cannot be trusted. <strong>What to check:</strong> a low-SBR patch can also be biological, for example a region of cells with little RNA; the WTX guide (3.3) notes that one such region partly overlapped with FOV-QC flags. Compare the SBR map with the QC 05 maps. The table above also gives, for each section, the cells below −1, so the share flagged at 0 can be set against the stricter threshold used for Control.</p>
+<p><strong>Why it matters.</strong> In such regions a large part of each cell’s counts may be non-specific, so expression differences there cannot be trusted. <strong>What to check:</strong> a low-SBR patch can also be biological, for example a region of cells with little RNA; the WTX guide (3.3) notes that one such region partly overlapped with FOV-QC flags. Compare the SBR map with the QC 05 maps. The table above also gives, for each section, the cells below −1, so the share flagged at 0 can be compared with the stricter threshold used for Control.</p>
 <p>The smoothing is done in R with <code>smoothed_sbr()</code> (Settings and files), which computes the same Gaussian-kernel weighting that the WTX guide computes with the Python package liana.</p>
 </section>
 <section id="qc-09-cells-whose-transcripts-proseg-splits-between-several-cells" class="level2">
@@ -2824,7 +2824,7 @@ qc:
 </tr>
 <tr class="odd">
 <td><code>score_proseg_section()</code></td>
-<td>Check the ProSeg output against its input and compute purity per cell</td>
+<td>Compare the ProSeg output with its input and compute purity per cell</td>
 <td>09</td>
 </tr>
 <tr class="even">

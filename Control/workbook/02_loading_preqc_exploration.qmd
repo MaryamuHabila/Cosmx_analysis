@@ -321,7 +321,7 @@ p_sections
 
 On the map, each section is labelled with its final name, its DBSCAN cluster and its number of cells.
 
-::: {.callout-important title="Check the sections against the slide image in AtoMx"}
+::: {.callout-important title="Compare the sections with the slide image in AtoMx"}
 - **Number of sections:** it should equal the number of tissue pieces on the slide. If one piece is split in two, increase `eps_mm`; if two pieces are joined, decrease it.
 - **Names:** C1, C2 … are positions, not sample IDs. To use sample names, open `section_name_mapping_template.yaml` (in the output folder), paste it into the configuration file under `sections:`, replace the names on the right, and run the page again.
 :::
@@ -689,7 +689,7 @@ transcript_bands:
 | `px_um` | Size of one CosMx image pixel: 0.120280945 µm. Converts cell areas and positions between pixels and µm | 1, 2, 7 |
 | `control_probe_regex` | Names of the control probes in AtoMx; used only when the object has to be built from the flat files | 1 |
 | `required_assays`, `required_metadata` | What the later QC steps need; checked in Step 2 | 2 |
-| `expected_n_fov`, `expected_n_cells` | **Copied by hand from the study summary in AtoMx** (150 non-empty FOVs, 70,316 cells) before the script was run. They are not computed: Step 3 compares the export against them. Set them to `null` to skip the check | 3 |
+| `expected_n_fov`, `expected_n_cells` | **Copied by hand from the study summary in AtoMx** (150 non-empty FOVs, 70,316 cells) before the script was run. They are not computed: Step 3 compares the export with them. Set them to `null` to skip the check | 3 |
 | `slide_name_column` | `null`: the slide name is taken from the first of `Run_Tissue_name`, `tissue`, `slide_ID`, `Run_name` present | 3 |
 | `slide_gap_mm` | Gap between slides on whole-study maps: 2 mm | 3 |
 | `sections: eps_mm`, `min_pts` | DBSCAN settings: 1 mm and 1 (see Step 6) | 6 |
