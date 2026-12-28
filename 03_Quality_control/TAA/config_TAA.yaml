@@ -1,0 +1,130 @@
+# =============================================================================
+# config_TAA.yaml - every path and setting of the TAA scripts
+# Lives in: Cosmx_analysis/Scripts_TAA_Final_Dec_2026/config_TAA.yaml
+# Dec 2026: 6 tissue sections (see sections:); results in /Volumes/Untitled 2/Celltyping_Dec/TAA
+# Same QC settings as the Control / AAA runs (config_Control.yaml, config_QC_COUNTS_AAA.yaml).
+# Read by: TAA_Script1_Loading.R, TAA_Script2_QC_03_to_09.R,
+#          TAA_Script3_QC_two_versions_and_objects.R, TAA_Script4_transcript_bands_xy.R
+# =============================================================================
+
+sample_label: "TAA CosMx (TM_AC TAA set 2)"
+condition: "TAA"                       # 'condition' column of every cell in the filtered objects
+
+# ---- input / output locations ----
+paths:
+  # Dec 2026: results moved to the external drive; scripts stay in Desktop/Cosmx_analysis/Scripts_TAA_Final_Dec_2026
+  results_root: "/Volumes/Untitled 2/Celltyping_Dec/TAA"
+  # the downloaded AtoMx export (if this folder is not found, the single folder inside <results_root>/00_AtoMx_export is used)
+  export_dir:   "/Volumes/Untitled 2/Celltyping_Dec/TAA/00_AtoMx_export/TM_ACTAAset2_30_11_2026_22_02_59_643"
+  seurat_file:  null                   # null = the seuratObject*.RDS found in export_dir; if none, built from the flat files
+  load_dir:     "/Volumes/Untitled 2/Celltyping_Dec/TAA/Loading_TAA"
+  qc_dir:       "/Volumes/Untitled 2/Celltyping_Dec/TAA/QC_TAA"
+  qc_counts_dir: "/Volumes/Untitled 2/Celltyping_Dec/TAA/QC_TAA/QC_COUNTS"
+
+plot_dpi: 300
+px_um: 0.120280945                                           # um per pixel (CosMx)
+control_probe_regex: "^(FalseCode|SystemControl|NegPrb|Negative)"   # control probes: not RNA
+
+# ---- checks on the Seurat object ----
+required_assays: ["RNA", "negprobes", "falsecode"]
+required_metadata: ["fov", "x_slide_mm", "y_slide_mm", "Area", "nCount_RNA", "nFeature_RNA",
+                    "nCount_negprobes", "nCount_falsecode", "SplitRatioToLocal"]
+expected_n_fov: 393                                          # AtoMx: 393 non-empty FOVs
+expected_n_cells: 251000                                     # AtoMx: 251,000 cells
+
+# ---- slides: the study may hold more than one slide ----
+# slide of each cell = the number in its name "c_<slide>_<fov>_<cell>"; slide_name_column is shown next to it
+slide_name_column: null                                      # null = Run_Tissue_name / tissue / slide_ID if present
+slide_gap_mm: 2                                              # gap between slides in the whole-study plots
+
+# ---- tissue sections by DBSCAN, per slide (Control: eps 1 mm, minPts 1) ----
+# TAA has 6 TISSUE SECTIONS. DBSCAN (eps 1 mm) finds 5: its S1_sec04 holds two pieces lying
+# < 1 mm apart (bottom row: sparse piece on the left + dense piece next to it). split_sections
+# splits it, then all sections are renamed in reading order (rows top to bottom, left to right):
+#   S1_sec01-03 unchanged | old S1_sec04 -> S1_sec04 (left) + S1_sec05 (middle) | old S1_sec05 -> S1_sec06
+sections:
+  eps_mm: 1
+  min_pts: 1
+  row_gap_mm: 3                                              # reading order: new row if section centres differ > 3 mm in y
+  expected_n_sections: 6                                     # the scripts STOP if there are not 6 sections
+  split_sections:                                            # key = the DBSCAN group (4th in reading order) holding 2 pieces
+    S1_sec04:
+      n_parts: 2
+      method: "gap"                                          # gap = automatic (widest gap between the pieces)
+      min_part_frac: 0.05                                    # each piece >= 5% of the section's cells
+      eps_min_mm: 0.3                                        # gap search from eps_mm down to 0.3 mm
+      # If Loading_TAA/spatial_plots/01_sections/split_check_S1_sec04_S1_sec05.png is wrong:
+      #   method: "line"  and  line: [x1, y1, x2, y2]  (x_slide_mm / y_slide_mm, read from that plot)
+      line: null
+  # real sample IDs instead of S1_sec01 ...: paste Loading_TAA/section_name_mapping_template.yaml here
+  section_name_mapping: null
+  stop_if_no_section_names: false                            # ignored by TAA_Script1 (it never stops for names)
+
+area_bin_mm: 0.05                                            # 50 um grid for the occupied tissue area
+genes_to_show: ["ACTA2", "MYH11", "PECAM1", "CD68", "COL1A1"]   # transcript locations (Loading 11d)
+save_polygons: true                                          # cell outlines (large for 251k cells)
+save_per_section_files: true                                 # per-section matrices + Seurat objects (Loading CHUNK 10/12)
+
+# ---- PRE-QC transcript bands (Loading 11e): 0 to <50 | 50 to <100 | 100 to 200 | >200 ----
+transcript_bands:
+  breaks:  [50, 100, 200]
+  colours: ["#D7191C", "#FDAE61", "#A6D96A", "#1A9641"]      # red, orange, light green, dark green
+
+# ---- PRE-QC 7 bands on x-y, cells and FOVs (TAA_Script4_transcript_bands_xy.R) ----
+transcript_band_plots:
+  out_subdir: "00_transcripts_per_cell_and_FOV_xy"           # inside paths: qc_counts_dir
+  breaks:  [5, 10, 20, 50, 100, 200]
+  colours: ["#7B00D4", "#E6194B", "#F58231", "#FFC000", "#2CA02C", "#00B8E6", "#000000"]
+  fov_statistic: "mean"
+  point_size_slide: 0.35
+  point_size_section: 0.9
+
+# ---- QC 03-09 (TAA_Script2_QC_03_to_09.R), same values as the Control / AAA QC ----
+qc:
+  low_counts:                                                # QC 03: min(count, q_cap percentile), per section
+    count: 10
+    q_cap: 0.05
+  area_threshold_px: 30000                                   # QC 04 (vignette)
+  fov_qc:                                                    # QC 05 (Danaher 2024), run per section, defaults 0.6 / 0.6
+    utils_url: "https://raw.githubusercontent.com/Nanostring-Biostats/CosMx-Analysis-Scratch-Space/Main/_code/FOV%20QC/FOV%20QC%20utils.R"
+    barcodes_url: "https://raw.githubusercontent.com/Nanostring-Biostats/CosMx-Analysis-Scratch-Space/Main/_code/FOV%20QC/barcodes_by_panel.RDS"
+    barcode_panel: "Hs_6k"                                   # 6,183 genes = 6k Discovery panel
+  ncount_nfeature:                                           # QC 06: mean +- 2.5 SD in log10 space, per section
+    n_sd: 2.5
+  fov_border:                                                # QC 07: 0 < SplitRatioToLocal < 0.5
+    split_ratio_threshold: 0.5
+  sbr:                                                       # QC 08: liana gaussian kernel (vignette 2)
+    neg_assay: "negprobes"
+    bandwidth: 0.010                                         # mm (10 um)
+    weight_cutoff: 0.08
+    max_neighbours: 100
+    epsilon: 1.0e-9
+    thresholds: [0, -1]                                      # log2(SBR) < 0 (default) and < -1 ("minus_one")
+  proseg:                                                    # QC 09
+    binary: "~/.cargo/bin/proseg"                            # cargo install proseg; else found on PATH
+    pixel_size_um: 0.12028                                   # ProSeg's CosMx value
+    purity_threshold: 0.5
+    min_transcripts_eval: 3
+    coord_tolerance_um: 0.05                                 # linking check ProSeg output <-> input
+    max_transcript_nucleus_distance: null                    # null = ProSeg default
+    n_threads: null                                          # null = all cores
+    rerun_proseg: false                                      # false = reuse ProSeg output already written
+    reuse_proseg_from_archive: true                          # copy ProSeg output of the archived 5-section run for sections
+                                                             # whose transcript file is byte-identical (S1_sec01-03, 05 -> 06)
+    min_pct_tx_matched: 90                                   # % of in-cell transcripts linked to a Seurat cell
+  descriptive:
+    n_neighbours: 50                                         # smoothed background (vignette 1, 4.3)
+
+# ---- the TWO versions = the TWO filtered objects (TAA_Script3) ----
+# cell removed if ANY QC of the version flags it; QC 03 = min(10, 5th percentile) per section
+versions:
+  - tag: "QC03_04_05_06_07_08_09_10counts_5pct"              # QC 08 = log2(SBR) < 0 (default)
+    folder: "low_counts_and_5%_threshold"
+    qcs: ["03", "04", "05", "06", "07", "08", "09"]
+    sbr_threshold: 0
+  - tag: "QC03_04_05_06_07_08_minus_one_09_10counts_5pct"    # QC 08 = log2(SBR) < -1
+    folder: "low_counts_and_5%_threshold"
+    qcs: ["03", "04", "05", "06", "07", "08", "09"]
+    sbr_threshold: -1
+transcript_plots_qc03_also: true                             # also map transcripts of QC 03-flagged cells
+build_objects: true                                          # false = flags, plots and tables only
