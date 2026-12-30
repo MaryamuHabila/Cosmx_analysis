@@ -21,4 +21,3 @@ The five folders follow the steps of the workbook; each holds one subfolder per 
 The rendered website is on the `gh-pages` branch. No data are stored in this repository; the paths to the data are set at the top of each script and in each `config_<study>.yaml`.
 
 
-This repository holds the scripts as they were run, including the lncRNA probes. Version 2 of the workbook, without them: https://github.com/MaryamuHabila/Cosmx_analysis2 (website https://maryamuhabila.github.io/Cosmx_analysis2/).
