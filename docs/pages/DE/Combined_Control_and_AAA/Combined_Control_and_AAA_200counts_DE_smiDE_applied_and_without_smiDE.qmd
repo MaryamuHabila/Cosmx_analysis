@@ -1,0 +1,273 @@
+---
+title: "Differential expression: smiDE applied and without smiDE"
+subtitle: "Combined Control and AAA: each cell state and each cell type, AAA vs Control, both versions side by side"
+page-layout: full
+lightbox: true
+---
+
+This page repeats the AAA vs Control comparisons of the page **Differential expression: Combined Control and AAA** with the settings listed below. Every comparison is shown twice, side by side: **smiDE applied** and **without smiDE**.
+
+```{r}
+#| label: setup
+#| code-fold: true
+#| code-summary: "Set-up code: the results folders"
+#| message: false
+#| warning: false
+suppressPackageStartupMessages({ library(data.table); library(knitr) })
+run_name <- "Combined_Control_and_AAA_200counts"
+de_dir   <- Sys.getenv("DE_OUT_DIR", "/Users/maryamuhabilausman/Desktop/ST_Quato/DE/Combined_Control_and_AAA")   # <- change here: the DE folder
+out_dir  <- file.path(de_dir, "smiDE_applied_and_without_smiDE"); ovw_dir <- file.path(out_dir, "00_overview")
+script_file <- "Combined_Control_and_AAA_Script6_DE_smiDE_applied_and_without_smiDE_200counts.R"      # in the folder of this page
+filters  <- c(smiDE_applied = "smiDE applied", no_smiDE = "without smiDE", smiDE_strict = "smiDE applied (earlier rule)")
+fmt       <- function(n) format(n, big.mark = ",", scientific = FALSE, trim = TRUE)
+safe_name <- function(s) gsub("_+$", "", gsub("^_+", "", gsub("[^A-Za-z0-9+]+", "_", s)))
+stopifnot("no results - run Script6 first" = file.exists(file.path(out_dir, "de_index.csv")))
+index <- fread(file.path(out_dir, "de_index.csv"))
+for (cn in intersect(c("genes_up", "genes_down", "lnc_significant", "cluster", "code", "group_1", "group_2", "fit"), names(index)))
+  set(index, j = cn, value = fifelse(is.na(index[[cn]]), "", as.character(index[[cn]])))
+prm <- fread(file.path(out_dir, "parameters.csv")); prm_v <- function(p) prm[parameter == p, value][1]
+min_cells <- as.integer(prm_v("min_cells_per_sample")); min_pat <- as.integer(prm_v("min_samples_per_condition"))
+if (file.exists(script_file)) knitr::read_chunk(script_file)
+```
+
+```{r}
+#| label: display-helper
+#| echo: false
+fig_dir <- file.path("figures_DE", paste0(run_name, "_smiDE_applied"))
+png_of <- function(f, key) {
+  if (!file.exists(f)) return(NA_character_)
+  dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+  dest <- file.path(fig_dir, paste0(safe_name(key), ".png"))
+  if (file.exists(dest) && file.mtime(dest) >= file.mtime(f)) return(dest)
+  if (!requireNamespace("magick", quietly = TRUE)) stop("the plots need the R package magick:  install.packages(\"magick\")")
+  im <- magick::image_scale(magick::image_read(f), "2600x>"); magick::image_write(im, dest, format = "png"); rm(im); invisible(gc(FALSE)); dest
+}
+md_img <- function(f, key) { d <- png_of(f, key); if (is.na(d)) "*(no plot: no gene in this version)*" else paste0("![](", d, ")") }
+pfmt <- function(p) ifelse(is.na(p), "", formatC(p, format = "g", digits = 2))
+options(knitr.kable.NA = "")
+show_tab <- function(x) { cat('<div style="max-height: 460px; overflow: auto; font-size: 0.82em;">\n\n'); print(knitr::kable(x, format = "pipe", align = "l")); cat("\n\n</div>\n\n") }
+click_tab <- function(title, intro, x) { cat('::: {.callout-note collapse="true" title="', title, ' (click to open)"}\n', intro, "\n\n", sep = ""); show_tab(x); cat(":::\n\n") }
+gene_md <- function(g, lnc, flag) paste0(ifelse(lnc, paste0("**", g, "**"), g), ifelse(flag, " &#9650;", ""))
+gene_list <- function(g, n = 30) { g <- strsplit(g, ", ", fixed = TRUE)[[1]]; if (!length(g)) return("none"); if (length(g) <= n) paste(g, collapse = ", ") else paste0(paste(head(g, n), collapse = ", "), " and ", length(g) - n, " more") }
+```
+
+## What is compared, and the settings used
+
+### Yes: pseudobulk from all cells of each group
+
+For each comparison, the raw counts of **all cells of one patient in one group** are added up, gene by gene. This gives one column per patient: at most 6 AAA columns against 7 Control columns. DESeq2 compares these columns. The number of cells makes each column less noisy; it does not add samples.
+
+### Why most comparisons could not be tested before
+
+A comparison was dropped when fewer than 10 genes were left after the filters. Two settings worked together:
+
+1. **Patients with 1 to 4 cells were included.** Their pseudobulks hold only a few hundred to a couple of thousand counts, so almost every gene is zero in them.
+2. **The low-expression cut-off is relative to the size of the samples.** `edgeR::filterByExpr` asks for the equivalent of 10 counts in a sample of median size, in at least as many patients as the smaller condition holds. With very small samples almost no gene can meet that in enough patients.
+
+The smiDE filter then removed further genes, because it dropped a gene that was at risk in **either** condition, and a gene **not detected** in the few AAA cells counted as at risk. The table shows, for each group, what each filter had left in the earlier run.
+
+```{r}
+#| label: old-filters
+#| echo: false
+#| results: asis
+main <- unique(index[part != "3_Within_condition", .(part, group, dir)])
+old <- rbindlist(lapply(seq_len(nrow(main)), function(i) {
+  p <- strsplit(main$dir[i], "/")[[1]]; f <- file.path(de_dir, p[1], "AAA_vs_Control", p[2], "gene_filters.csv")
+  if (!file.exists(f)) return(NULL)
+  g <- fread(f); r <- index[group == main$group[i] & part == main$part[i]]
+  data.table(group = main$group[i], `passed low-expression filter (earlier run)` = fmt(sum(g$expressed)), `passed smiDE (earlier run)` = fmt(sum(g$overlap_safe)),
+             `passed both = tested (earlier run)` = fmt(sum(g$tested)),
+             `tested now, smiDE applied` = r[filter == "smiDE_applied", fifelse(is.na(n_genes_tested), "not tested", fmt(n_genes_tested))],
+             `tested now, without smiDE` = r[filter == "no_smiDE", fifelse(is.na(n_genes_tested), "not tested", fmt(n_genes_tested))])
+}))
+if (nrow(old)) show_tab(old) else cat("*(the gene_filters.csv files of Script5 were not found, so this table is not shown)*\n\n")
+```
+
+### The settings, before and now
+
+| Setting | Earlier page | Here | Why |
+|---|---|---|---|
+| Cells per patient | at least 1 | **at least `r min_cells`** | Patients with a handful of cells add noise and make the low-expression filter fail |
+| Low-expression filter | `filterByExpr`, min. count 10 | **`r prm_v("expression filter")`** | A fixed, low cut-off that does not depend on sample size and does not look at the condition |
+| smiDE filter | removed if at risk in **either** condition | **removed if at risk in both** | A gene clean in one condition and undetected in the other can be a real difference |
+| Reported genes | padj < 0.05 | padj < 0.05 = **significant**; padj 0.05 to 0.10 = **suggestive** | A second tier, always kept apart |
+| Patient = sample; at least `r min_pat` per condition; Benjamini–Hochberg | yes | **unchanged** | These define the test: the patient is the replicate, and p-values are corrected for the number of genes tested |
+
+**One fit, read twice.** DESeq2 is fitted once per comparison, on all expressed genes. The two versions use this same fit, so a gene has the **same log2 fold change and p-value** in both. What differs is which genes are tested, and therefore `padj`.
+
+::: {.callout-important title="How to read the version without smiDE"}
+Genes marked **▲** would be removed by the smiDE filter: in both tissues, the neighbouring cells of other types express them at least as strongly as the cell type itself. In endothelial cells and fibroblasts, which lie among many smooth muscle cells, a ▲ gene may be signal from a neighbour. Treat ▲ genes as candidates to check on the tissue, not as findings of that cell type.
+
+For smooth muscle cells smiDE changes little. That does not show that they are free of neighbour signal: the ratio averages over all cells of the type, and smooth muscle cells with no other cell type nearby count as zero, which keeps it low.
+:::
+
+```{r de-settings, eval=FALSE}
+#| code-fold: true
+#| code-summary: "R code: the settings"
+```
+
+```{r de-run, eval=FALSE}
+#| code-fold: true
+#| code-summary: "R code: one pseudobulk DESeq2 fit, read with and without smiDE"
+```
+
+```{r}
+#| label: show-one
+#| echo: false
+side_tab <- function(d, v) {
+  f <- file.path(d, v, "table_shown.csv"); if (!file.exists(f)) { cat("*No gene left to test.*\n\n"); return(invisible()) }
+  x <- fread(f); cat("*Shown: ", paste(sprintf("%s (%d)", unique(x$tier), as.integer(table(factor(x$tier, unique(x$tier))))), collapse = ", "), "*\n\n", sep = "")
+  y <- x[, .(gene = gene_md(gene, lncRNA_of_interest, !smiDE_applied), log2FC = round(log2FoldChange, 2), pvalue = pfmt(pvalue), padj = pfmt(padj), tier)]
+  if ("same_change_in_clusters" %in% names(x)) y[, `also in clusters` := fifelse(is.na(x$same_change_in_clusters), "", as.character(x$same_change_in_clusters))]
+  show_tab(y)
+}
+enr_show <- function(d, key, tst, rf) {
+  sm <- file.path(d, "smiDE_applied", "enrichment_summary.csv")
+  cat("**Gene set enrichment, smiDE applied: GO biological processes**\n\n")
+  if (!file.exists(sm)) { cat("*Not run yet: run STEP 7 of Script6.*\n\n"); return(invisible()) }
+  s <- fread(sm); cat(":::: {layout-ncol=\"2\"}\n\n")
+  for (dr in c("up", "down")) {
+    z <- s[direction == dr]; f <- file.path(d, "smiDE_applied", paste0("enrichment_", dr, ".tiff"))
+    mth <- if (nrow(z) && "method" %in% names(z)) z$method[1] else "top-100 list"
+    cat("::: {}\n**", if (dr == "up") paste0("Higher in ", tst) else paste0("Lower in ", tst, " (higher in ", rf, ")"), ", ", mth, ".** ", if (nrow(z)) z$note[1] else "", "\n\n", sep = "")
+    if (file.exists(f)) cat(md_img(f, paste0(key, "_enrich_", dr)), "\n\n", sep = "")
+    cat(":::\n\n")
+  }
+  cat("::::\n\n")
+}
+show_one <- function(g, prt, key, heading) {
+  r <- index[part == prt & group == g]; d <- file.path(out_dir, r$dir[1]); st <- fread(file.path(d, "samples.csv"))
+  cat("### ", heading, "\n\n", sep = "")
+  cells_line <- paste(st[, sprintf("%s (%s%s)", patient, fmt(n_cells), fifelse(included, "", ", left out"))], collapse = "; ")
+  if (all(r$status != "done")) {
+    cat("::: {.callout-warning title=\"Not tested\"}\n", r$status[1], ".\n\nCells per patient: ", cells_line, ".\n:::\n\n", sep = ""); return(invisible()) }
+  a <- r[1]
+  cat(sprintf("**What was compared.** %d AAA patients (%s cells) against %d Control patients (%s cells). %s of the %s panel genes passed the low-expression filter.\n\n",
+              a$n_patients_test, fmt(a$n_cells_test), a$n_patients_ref, fmt(a$n_cells_ref), fmt(a$n_expressed), fmt(a$n_genes_panel)))
+  small <- st[included == TRUE & n_cells < 10, .N]
+  if (small) cat("*", small, " of the patients included have fewer than 10 cells: read this result with care.*\n\n", sep = "")
+  show_tab(r[, .(version = filters[filter], `genes tested` = fmt(n_genes_tested), `significant (higher / lower in AAA)` = sprintf("%d (%d / %d)", n_significant, n_up, n_down),
+                 `of these &#9650;` = n_sig_flagged, `suggestive (higher / lower)` = sprintf("%d (%d / %d)", n_suggestive, n_sugg_up, n_sugg_down), `p < 0.05` = sprintf("%s (%.1f%%)", fmt(n_nominal), pct_nominal))])
+  cat("::: {.panel-tabset}\n\n#### Volcano plots, side by side\n\n", md_img(file.path(d, "volcano_side_by_side.tiff"), paste0(key, "_volcano")), "\n\n", sep = "")
+  cat("#### Tables, side by side\n\n:::: {layout-ncol=\"2\"}\n\n::: {}\n**", filters[1], "**\n\n", sep = ""); side_tab(d, "smiDE_applied")
+  cat(":::\n\n::: {}\n**", filters[2], "**\n\n", sep = ""); side_tab(d, "no_smiDE"); cat(":::\n\n::::\n\n")
+  cat("#### Dot plots (one row per patient)\n\n**", filters[1], "**\n\n", md_img(file.path(d, "smiDE_applied", "dotplot.tiff"), paste0(key, "_dot_smiDE")),
+      "\n\n**", filters[2], "**\n\n", md_img(file.path(d, "no_smiDE", "dotplot.tiff"), paste0(key, "_dot_noSmiDE")), "\n\n", sep = "")
+  cat("#### PCA of the patients\n\n", md_img(file.path(d, "PCA.tiff"), paste0(key, "_PCA")), "\n\n:::\n\n", sep = "")
+  enr_show(d, key, a$test, a$ref)
+  for (v in names(filters)[1:2]) { z <- r[filter == v & status == "done"]; if (nrow(z) && z$n_significant > 0)
+    cat("**", filters[v], ".** Higher in AAA: ", gene_list(z$genes_up), ". Lower in AAA: ", gene_list(z$genes_down), ".\n\n", sep = "") }
+  cmp <- fread(file.path(d, "comparison_smiDE_vs_without.csv"))
+  if (nrow(cmp)) click_tab(sprintf("Table: what smiDE changes, gene by gene (%d genes)", nrow(cmp)),
+    "Every gene with padj < 0.10 in either version. An empty padj with smiDE means that smiDE removed the gene.",
+    cmp[, .(gene = gene_md(gene, lncRNA_of_interest, !smiDE_applied), log2FC = round(log2FoldChange, 2), pvalue = pfmt(pvalue), `padj with smiDE` = pfmt(padj_smiDE_applied),
+            `padj without smiDE` = pfmt(padj_no_smiDE), `% cells AAA` = pct_cells_AAA, `% cells Control` = pct_cells_Control, `overlap ratio AAA` = overlap_ratio_AAA,
+            `overlap ratio Control` = overlap_ratio_Control, `what smiDE changes` = what_smiDE_changes)])
+  l <- fread(file.path(d, "lncRNAs_of_interest.csv"))
+  click_tab("Table: the lncRNAs of interest", "log2FC = AAA / Control.", l[, .(lncRNA = paste0("**", gene, "**"), log2FC = round(log2FoldChange, 2), pvalue = pfmt(pvalue),
+            `padj with smiDE` = pfmt(padj_smiDE_applied), `padj without smiDE` = pfmt(padj_no_smiDE), note)])
+  click_tab("Table: the cells each patient contributed", paste0("Patients with fewer than ", min_cells, " cells are left out."), st[, .(condition, patient, cells = n_cells, `total counts` = fmt(total_counts), included)])
+}
+glance <- function(prt) {
+  x <- index[part == prt]; x[, res := fifelse(status == "done", sprintf("%d (+%d)", n_significant, n_suggestive), fifelse(startsWith(status, "no gene"), "no gene left", "not tested"))]
+  w <- dcast(x, group + n_patients_test + n_patients_ref ~ filter, value.var = "res")[match(unique(x$group), group)]
+  w[, .(group, `patients (AAA / Control)` = paste(n_patients_test, "/", n_patients_ref), `smiDE applied` = smiDE_applied, `without smiDE` = no_smiDE, `smiDE applied (earlier rule)` = smiDE_strict)]
+}
+```
+
+## Gene set enrichment of the top 100 genes
+
+For each comparison below, the genes found with **smiDE applied** are tested for enriched GO biological processes, separately for the genes higher and the genes lower in the first condition:
+
+- **Genes:** padj < 0.05 and log2FC ≥ 0.5 (higher) or ≤ −0.5 (lower), ranked by padj; the top 100 are used, or all of them if fewer pass. Lists of fewer than 5 genes are not tested.
+- **Background:** every gene tested in that comparison, so a term is not called enriched only because its genes are on the CosMx panel.
+- **Test:** over-representation (clusterProfiler `enrichGO`), Benjamini–Hochberg padj. Terms with padj < 0.05 are shown, at most 15, the smallest padj at the top.
+- **When the top-100 list gives no enrichment:** if fewer than 5 genes pass padj < 0.05 and |log2FC| ≥ 0.5 in a direction, or the list is tested but no GO term reaches padj < 0.05, a **ranked GSEA** (clusterProfiler `gseGO`, GO biological processes) is shown for that direction instead. It uses every gene tested, ranked by the DESeq2 statistic, with no significance cut-off: terms whose genes gather at the top of the ranking are enriched in the genes higher (NES > 0), terms at the bottom in the genes lower (NES < 0). The label above each plot and its title say which method was used and why the top-100 list gave no result. The results of the top-100 list are kept in the CSV and Excel files either way. If no GSEA term reaches padj < 0.05 either, the 15 terms with the smallest p-values are shown, and the plot says that none is significant.
+- **Reading the plot:** one bar per term; its length and the number on it give how many genes of the list are in the term (for the ranked GSEA: the leading-edge genes, which drive the enrichment). Colour gives the padj of the term: red to green for the genes higher (greener = smaller padj), light to dark blue for the genes lower (darker = smaller padj).
+
+The top-100 list tests significant genes only; the ranked GSEA uses all genes and can find a shift shared by many genes when no single gene is significant. GO terms overlap, so neighbouring bars often share genes.
+
+```{r de-enrichment, eval=FALSE}
+#| code-fold: true
+#| code-summary: "R code: the gene set enrichment"
+```
+
+## All results at a glance
+
+Each cell gives the number of **significant** genes (padj < 0.05), then in brackets the number of **suggestive** genes (padj 0.05 to 0.10).
+
+```{r}
+#| label: glance
+#| echo: false
+#| results: asis
+show_tab(rbind(glance("1_Same_cell_state"), glance("2_Same_celltype")))
+cat(md_img(file.path(out_dir, "DE_overview_n_genes.tiff"), "overview"), "\n\n")
+```
+
+## Part 1: the same cell state, AAA vs Control
+
+```{r}
+#| label: part1
+#| echo: false
+#| results: asis
+for (g in unique(index[part == "1_Same_cell_state"][order(cluster), group])) show_one(g, "1_Same_cell_state", paste("p1", index[group == g, cluster][1]), g)
+```
+
+## Part 2: the same cell type, AAA vs Control
+
+All clusters of one cell type are pooled. A pooled result can come from a different **mix** of cell states in the two tissues rather than from a change within cells. The mix is:
+
+```{r}
+#| label: mix
+#| echo: false
+#| results: asis
+mx <- fread(file.path(ovw_dir, "mix_of_cell_states_pct.csv"))
+show_tab(mx[, .(`cell type` = cell_type, cluster, code, `% of the type in Control` = Control, `% of the type in AAA` = AAA)])
+```
+
+In the tables, **also in clusters** lists the single clusters in which the gene changes in the same direction with p < 0.05. A gene with clusters listed changes within cell states too; an empty cell means that the mix may explain it.
+
+```{r}
+#| label: part2
+#| echo: false
+#| results: asis
+for (g in unique(index[part == "2_Same_celltype", group])) show_one(g, "2_Same_celltype", paste("p2", g), paste0("All ", g))
+```
+
+## Part 3: do the settings create false results?
+
+The patients of **one** condition are split into two groups and compared with the same settings. No real difference is expected. Two numbers matter: the significant genes (should be about 0) and the share of genes with p < 0.05 (should be about 5% or less). Clearly higher numbers would mean that the settings give more positive results than expected by chance.
+
+```{r}
+#| label: part3
+#| echo: false
+#| results: asis
+r3 <- index[part == "3_Within_condition" & status == "done" & filter != "smiDE_strict"]
+if (nrow(r3)) {
+  s3 <- r3[, .(`groups of cells tested` = .N, `significant genes` = sum(n_significant), `suggestive genes` = sum(n_suggestive), `mean % of genes with p < 0.05` = round(mean(pct_nominal), 1),
+               `highest % in one group` = max(pct_nominal)), by = .(condition = cohort, combination, `group 1` = group_1, `group 2` = group_2, version = filters[filter])]
+  show_tab(s3)
+  h <- r3[n_significant > 0]
+  if (nrow(h)) click_tab("Table: the splits with a significant gene", "The same genes in Parts 1 and 2 should be read with care.",
+    h[, .(condition = cohort, combination, group, version = filters[filter], significant = n_significant, genes = mapply(function(a, b) gene_list(paste(c(a, b)[nzchar(c(a, b))], collapse = ", ")), genes_up, genes_down))])
+} else cat("No split could be tested.\n\n")
+```
+
+## Limits
+
+- **Each condition is on its own slide**, so a difference between AAA and Control is also a difference between slides. No setting can separate the two.
+- **Small groups stay small.** The filter settings decide how many genes are tested; they do not add patients or cells.
+- **The results are exploratory.** The settings above were chosen after a first analysis with other filter settings. Report them with the settings used.
+
+## Settings and files
+
+```{r}
+#| label: settings
+#| echo: false
+#| results: asis
+click_tab("Table: the settings of the run", "As written by Script6 to `parameters.csv`.", prm)
+```
+
+Run `Combined_Control_and_AAA_Script6_DE_smiDE_applied_and_without_smiDE_200counts.R`, then render this page (same folder). Results are in `smiDE_applied_and_without_smiDE/` inside the DE folder; the results of Script5 are not changed.
+
+Every DE result is also saved as Excel files in `/Users/maryamuhabilausman/Desktop/ST_Quato/DE/Combined_Control_and_AAA/Up_to_date_DE_Dec28`: one workbook per comparison and cell state or cell type (in `1_Same_cell_state/<comparison>/` and `2_Same_celltype/<comparison>/`), one per condition for Part 3, and `00_Summary_all_analyses.xlsx`, which lists every file. The first rows of each sheet name the comparison, the cell state or cell type, and what the sheet holds.
