@@ -2,7 +2,6 @@
 
 Analysis of CosMx Spatial Molecular Imager (SMI) 6K-panel data from human aorta: a control slide (non-diseased supra-infrarenal abdominal aorta, 7 tissue sections), a thoracic aortic aneurysm (TAA) slide (6 tissue sections) and an abdominal aortic aneurysm (AAA) slide (6 tissue sections).
 
-**Workbook (website):** https://maryamuhabila.github.io/Cosmx_analysis/
 
 Intern: Maryamu Habila · Supervisor: Shaun Webb · Bioinformatics Core, University of Edinburgh
 PhD supervisor: Tijana Mitic, Affiliation: Andrea Caporali
